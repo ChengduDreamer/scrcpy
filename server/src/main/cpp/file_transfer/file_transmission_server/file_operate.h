@@ -20,7 +20,7 @@ namespace tc {
 
 		std::tuple<bool, std::string, std::string> CreateNewFolder(const std::string& parent_path);
 
-		std::tuple<bool, uint64_t, uint64_t> IsExists(const std::string& path);
+		std::tuple<bool, uint64_t, uint64_t, bool> IsExists(const std::string& path);
 
 		std::tuple<bool, std::string, std::string> Rename(const std::string& old_path, const std::string& new_name);
 

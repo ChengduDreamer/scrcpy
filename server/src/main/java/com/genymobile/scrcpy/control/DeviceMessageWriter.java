@@ -23,12 +23,16 @@ public class DeviceMessageWriter {
         int type = msg.getType();
         dos.writeByte(type);
         switch (type) {
+            case DeviceMessage.TYPE_CLIPBOARD_REPLY:
             case DeviceMessage.TYPE_CLIPBOARD:
                 String text = msg.getText();
                 byte[] raw = text.getBytes(StandardCharsets.UTF_8);
                 int len = StringUtils.getUtf8TruncationIndex(raw, CLIPBOARD_TEXT_MAX_LENGTH);
                 dos.writeInt(len);
                 dos.write(raw, 0, len);
+                break;
+            case DeviceMessage.TYPE_SHOW_TOUCHES:
+                dos.writeByte(msg.getId());
                 break;
             case DeviceMessage.TYPE_ACK_CLIPBOARD:
                 dos.writeLong(msg.getSequence());

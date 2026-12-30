@@ -14,9 +14,18 @@ public abstract class SurfaceCapture {
 
     public interface CaptureListener {
         void onInvalidated();
+
+        void onKeyFrameRequested();
     }
 
-    private CaptureListener listener;
+    private volatile CaptureListener listener;
+
+    public final void requestKeyFrame() {
+        CaptureListener current = listener;
+        if (current != null) {
+            current.onKeyFrameRequested();
+        }
+    }
 
     /**
      * Notify the listener that the capture has been invalidated (for example, because its size changed).

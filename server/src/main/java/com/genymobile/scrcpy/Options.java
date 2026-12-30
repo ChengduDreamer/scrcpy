@@ -56,7 +56,11 @@ public class Options {
     private String videoEncoder;
     private String audioEncoder;
     private boolean powerOffScreenOnClose;
-    private boolean clipboardAutosync = true;
+    private boolean clipboardAutosync = false;
+    private String mirrorSession;
+    private String mirrorNativePath;
+    private boolean mirrorNotifications;
+    private boolean controlKeepAlive;
     private boolean downsizeOnError = true;
     private boolean cleanup = true;
     private boolean powerOn = true;
@@ -210,6 +214,22 @@ public class Options {
 
     public boolean getPowerOffScreenOnClose() {
         return this.powerOffScreenOnClose;
+    }
+
+    public String getMirrorSession() {
+        return mirrorSession;
+    }
+
+    public String getMirrorNativePath() {
+        return mirrorNativePath;
+    }
+
+    public boolean getControlKeepAlive() {
+        return controlKeepAlive;
+    }
+
+    public boolean getMirrorNotifications() {
+        return mirrorNotifications;
     }
 
     public boolean getClipboardAutosync() {
@@ -416,6 +436,18 @@ public class Options {
                     }
                 case "power_off_on_close":
                     options.powerOffScreenOnClose = Boolean.parseBoolean(value);
+                    break;
+                case "mirror_session":
+                    options.mirrorSession = value;
+                    break;
+                case "mirror_native_path":
+                    options.mirrorNativePath = value;
+                    break;
+                case "control_keep_alive":
+                    options.controlKeepAlive = Boolean.parseBoolean(value);
+                    break;
+                case "mirror_notifications":
+                    options.mirrorNotifications = Boolean.parseBoolean(value);
                     break;
                 case "clipboard_autosync":
                     options.clipboardAutosync = Boolean.parseBoolean(value);

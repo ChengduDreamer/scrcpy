@@ -25,6 +25,14 @@ public final class ControlMessage {
     public static final int TYPE_OPEN_HARD_KEYBOARD_SETTINGS = 15;
     public static final int TYPE_START_APP = 16;
     public static final int TYPE_RESET_VIDEO = 17;
+    // OriginPixel session controls carry no payload.
+    public static final int TYPE_CLIPBOARD_SYNC_OFF = 100;
+    public static final int TYPE_CLIPBOARD_SYNC_ON = 101;
+    public static final int TYPE_TOUCH_QUERY = 102;
+    public static final int TYPE_TOUCH_OFF = 103;
+    public static final int TYPE_TOUCH_ON = 104;
+    public static final int TYPE_REQUEST_KEY_FRAME = 105;
+    public static final int TYPE_KEEP_ALIVE = 106;
 
     public static final long SEQUENCE_INVALID = 0;
 

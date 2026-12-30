@@ -6,7 +6,7 @@
 #include <Poco/Net/SocketAddress.h>
 
 #include <fstream>
-#include <sstream>
+#include <cstdio>
 
 #include "mirror_message.pb.h"
 
@@ -22,212 +22,199 @@ NotificationRelay::NotificationRelay() {}
 
 NotificationRelay::~NotificationRelay() { Stop(); }
 
-// ---------------------------------------------------------------------------
-// Start / Stop
-// ---------------------------------------------------------------------------
+void NotificationRelay::SetSessionToken(std::string token) {
+    m_sessionToken = std::move(token);
+}
+
+void NotificationRelay::ClearSession() {
+    Stop();
+    if (m_sessionToken.size() == 96 && ReadTokenFile() == m_sessionToken.substr(0, 32)) {
+        std::remove(kTokenFilePath);
+    }
+    m_sessionToken.clear();
+}
 
 bool NotificationRelay::Start(int port) {
-    if (m_running) {
-        return true;
-    }
-
+    if (m_running) return true;
+    if (m_sessionToken.size() != 96) return false;
     try {
-        // Bind to loopback only: the companion APK lives on the same device;
-        // listening on 0.0.0.0 would expose the port to the LAN.
-        const Poco::Net::SocketAddress bindAddr(
-            "127.0.0.1", static_cast<Poco::UInt16>(port));
-        m_listenSocket = std::make_unique<Poco::Net::ServerSocket>(bindAddr);
-
+        m_listenSocket = std::make_unique<Poco::Net::ServerSocket>(
+            Poco::Net::SocketAddress("127.0.0.1", static_cast<Poco::UInt16>(port)));
         m_running = true;
         m_acceptThread = std::thread(&NotificationRelay::AcceptLoop, this);
-
-        // Token file is re-read per handshake, but warn early if it is already
-        // known to be missing: every connection will be rejected until PC
-        // writes it (see doc/notification-sync-design.md §2.3).
-        if (ReadTokenFile().empty()) {
-            LOGW("Token file %s missing/empty at start: all agent connections will be rejected",
-                 kTokenFilePath);
-        }
-
-        LOGI("Notification relay listening on 127.0.0.1:%d", port);
         return true;
-    } catch (const std::exception& e) {
-        LOGE("Notification relay start failed: %s", e.what());
+    } catch (const std::exception&) {
         m_running = false;
         m_listenSocket.reset();
+        LOGW("Notification relay unavailable");
         return false;
     }
 }
 
 void NotificationRelay::Stop() {
-    if (!m_running.exchange(false)) {
-        return;
+    m_running = false;
+    {
+        std::lock_guard lock(m_clientMutex);
+        m_enabled = false;
+        m_reporting = false;
+        if (m_clientSocket) {
+            try { m_clientSocket->shutdown(); } catch (...) {}
+        }
     }
-
-    // Closing the listen socket unblocks accept() in the accept thread; the
-    // accept thread's exit path then closes the client socket (unblocking the
-    // client thread's receiveBytes) and joins the client thread.
-    if (m_listenSocket) {
-        try {
-            m_listenSocket->close();
-        } catch (...) {}
-    }
-    if (m_acceptThread.joinable()) {
-        m_acceptThread.join();
-    }
+    if (m_acceptThread.joinable()) m_acceptThread.join();
     m_listenSocket.reset();
-
-    LOGI("Notification relay stopped");
 }
 
 bool NotificationRelay::IsRunning() const { return m_running; }
-
 bool NotificationRelay::HasAgent() const { return m_clientAuthed; }
 
 void NotificationRelay::SetSendToPcHandler(SendToPcHandler handler) {
     m_sendToPc = std::move(handler);
 }
 
-// ---------------------------------------------------------------------------
-// Accept thread (relay-lifetime)
-// ---------------------------------------------------------------------------
+void NotificationRelay::SetChannel(uint64_t generation) {
+    std::lock_guard lock(m_clientMutex);
+    m_pcGeneration = generation;
+    m_pcRequest = 0;
+    m_enabled = false; // every PC connection must opt in again
+    SendControlLocked();
+    PublishStateLocked();
+}
+
+void NotificationRelay::SetEnabled(bool enabled, uint64_t request) {
+    if (enabled && !Start()) {
+        std::lock_guard lock(m_clientMutex);
+        m_pcRequest = request;
+        PublishStateLocked();
+        return;
+    }
+    {
+        std::lock_guard lock(m_clientMutex);
+        m_pcRequest = request;
+        m_enabled = enabled && m_pcGeneration != 0;
+        SendControlLocked();
+        PublishStateLocked();
+    }
+    if (!enabled) Stop();
+}
 
 void NotificationRelay::AcceptLoop() {
-    LOGI("Relay accept thread started");
+    // Only a disconnected agent can be replaced. A failed local handshake
+    // must not evict a verified assistant.
     while (m_running) {
-        Poco::Net::StreamSocket socket;
         try {
-            socket = m_listenSocket->acceptConnection();
-        } catch (const std::exception& e) {
-            if (m_running) {
-                LOGE("Relay accept failed: %s", e.what());
+            if (!m_listenSocket->poll(Poco::Timespan(0, 200000), Poco::Net::Socket::SELECT_READ)) continue;
+            auto socket = m_listenSocket->acceptConnection();
+            socket.setSendTimeout(Poco::Timespan(0, 500000));
+            socket.setReceiveTimeout(Poco::Timespan(2, 0));
+            {
+                std::lock_guard lock(m_clientMutex);
+                if (!m_running) return;
+                m_clientSocket = socket;
             }
-            break;  // listen socket closed (Stop) or unrecoverable
+            ClientLoop(socket);
+        } catch (const std::exception&) {
+            if (m_running) LOGW("Assistant disconnected");
         }
-
-        if (!m_running) {
-            try { socket.close(); } catch (...) {}
-            break;
-        }
-
-        LOGI("Agent connected from %s", socket.peerAddress().toString().c_str());
-        // Bound the PC->agent control write so a stalled APK cannot block the
-        // WebSocket work thread (which also serves file transfer) forever.
-        socket.setSendTimeout(Poco::Timespan(5, 0));
-
-        // Single client: a new connection replaces the previous one (same
-        // policy as the WebSocket server). Closing the old socket makes its
-        // client thread's receiveBytes fail and exit, then we join it.
-        {
-            std::lock_guard<std::mutex> lock(m_clientMutex);
-            if (m_clientSocket) {
-                LOGI("New agent connection replaces the previous one");
-                CloseClientLocked();
-            }
-        }
-        if (m_clientThread.joinable()) {
-            m_clientThread.join();
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(m_clientMutex);
-            m_clientSocket = socket;  // shares the ref-counted SocketImpl
-            m_clientAuthed = false;
-        }
-        m_clientThread = std::thread(&NotificationRelay::ClientLoop, this, socket);
+        std::lock_guard lock(m_clientMutex);
+        m_clientAuthed = false;
+        m_agentVersion.clear();
+        m_confirmed = m_reporting = m_appOnly = false;
+        m_clientSocket.reset();
+        PublishStateLocked();
     }
-
-    // Exit path (normal Stop or accept failure): tear down the client side.
-    {
-        std::lock_guard<std::mutex> lock(m_clientMutex);
-        if (m_clientSocket) {
-            CloseClientLocked();
-        }
-    }
-    if (m_clientThread.joinable()) {
-        m_clientThread.join();
-    }
-    LOGI("Relay accept thread stopped");
 }
-
-// ---------------------------------------------------------------------------
-// Client thread (one per agent connection)
-// ---------------------------------------------------------------------------
 
 void NotificationRelay::ClientLoop(Poco::Net::StreamSocket socket) {
-    LOGI("Relay client thread started");
     std::vector<uint8_t> frame;
-    bool authed = false;
-
-    while (m_running) {
-        frame.clear();
-        if (!ReadFrame(socket, frame)) {
-            break;  // EOF, error, or socket closed by Stop/replacement
-        }
-
-        if (!authed) {
-            std::string agentVersion;
-            if (!VerifyHandshake(frame.data(), frame.size(), agentVersion)) {
-                LOGE("Agent handshake rejected, closing connection");
-                break;
-            }
-            authed = true;
-            {
-                std::lock_guard<std::mutex> lock(m_clientMutex);
-                // Only mark authed if this connection is still the current one.
-                if (m_clientSocket && *m_clientSocket == socket) {
-                    m_clientAuthed = true;
-                }
-            }
-            LOGI("Agent handshake OK (version=%s), entering relay mode",
-                 agentVersion.c_str());
-            // Forward the authenticated handshake to the PC: the panel's
-            // "agent connected" status is driven by kNotificationHandshake.
-            if (m_sendToPc) {
-                m_sendToPc(frame.data(), frame.size());
-            }
-            continue;
-        }
-
-        // Whitelist: only kNotificationEvent is forwarded to the PC. The
-        // envelope bytes are forwarded unchanged (already serialized by APK).
-        tc::Message msg;
-        if (!msg.ParseFromArray(frame.data(), static_cast<int>(frame.size()))) {
-            LOGE("Agent frame is not a valid tc::Message (%zu bytes), closing", frame.size());
-            break;
-        }
-        if (msg.type() != tc::kNotificationEvent) {
-            const uint64_t n = ++m_dropBadTypeCount;
-            if (n == 1 || n % 60 == 0) {
-                LOGW("Dropped non-event agent frame type=%d (total=%llu)",
-                     static_cast<int>(msg.type()), static_cast<unsigned long long>(n));
-            }
-            continue;
-        }
-        if (!m_sendToPc || !m_sendToPc(frame.data(), frame.size())) {
-            const uint64_t n = ++m_dropNoPcCount;
-            if (n == 1 || n % 60 == 0) {
-                LOGW("Dropped notification event: no PC channel (total=%llu)",
-                     static_cast<unsigned long long>(n));
-            }
-        }
-    }
-
-    // Clear the shared client slot only if it still refers to this connection
-    // (a replacement connection may already have taken it over).
+    std::string version;
+    if (!ReadFrame(socket, frame) || !VerifyHandshake(frame.data(), frame.size(), version)) return;
     {
-        std::lock_guard<std::mutex> lock(m_clientMutex);
-        if (m_clientSocket && *m_clientSocket == socket) {
-            m_clientSocket.reset();
-            m_clientAuthed = false;
+        std::lock_guard lock(m_clientMutex);
+        if (!m_running) return;
+        m_clientAuthed = true;
+        m_agentVersion = version;
+        SendControlLocked(); // also covers APK connecting after PC
+        PublishStateLocked();
+    }
+    while (m_running) {
+        if (!socket.poll(Poco::Timespan(0, 200000), Poco::Net::Socket::SELECT_READ)) continue;
+        if (!ReadFrame(socket, frame)) break;
+        tc::Message msg;
+        if (!msg.ParseFromArray(frame.data(), static_cast<int>(frame.size()))) break;
+        std::lock_guard lock(m_clientMutex);
+        if (msg.send_index() != m_revision || !m_pcGeneration) continue;
+        if (msg.type() == tc::kNotificationControl && msg.has_notification_control()) {
+            m_confirmed = true;
+            m_reporting = m_enabled && msg.notification_control().enable();
+            m_appOnly = m_reporting && msg.extra() == "app-only";
+            PublishStateLocked();
+        } else if (msg.type() == tc::kNotificationEvent && msg.has_notification_event()
+                   && m_reporting && m_enabled && m_sendToPc) {
+            // Build a fresh envelope. No token or additional payload can leak to the PC.
+            tc::Message event;
+            event.set_type(tc::kNotificationEvent);
+            event.set_send_index(m_stateRevision);
+            const auto &source = msg.notification_event();
+            // Current helpers replace the Android tag/key with an opaque
+            // numeric handle. Do not forward arbitrary tags or unknown fields.
+            if (source.key().empty() || source.key().size() > 20
+                || source.key().find_first_not_of("0123456789") != std::string::npos) continue;
+            auto *result = event.mutable_notification_event();
+            result->set_key(source.key());
+            result->set_action(source.action());
+            if (source.action() == tc::kNotifPosted) {
+                result->set_post_time(source.post_time());
+                result->set_app_name(source.app_name());
+                result->set_package_name(source.package_name());
+                if (!m_appOnly) {
+                    result->set_title(source.title());
+                    result->set_text(source.text());
+                }
+            } else if (source.action() != tc::kNotifRemoved) {
+                continue;
+            }
+            const auto data = event.SerializeAsString();
+            m_sendToPc(reinterpret_cast<const uint8_t*>(data.data()), data.size(), m_pcGeneration, false);
         }
     }
-    LOGI("Relay client thread stopped (authed=%d)", authed ? 1 : 0);
 }
 
-// ---------------------------------------------------------------------------
-// Frame I/O: 4-byte big-endian length + serialized tc::Message
-// ---------------------------------------------------------------------------
+void NotificationRelay::PublishStateLocked() {
+    if (!m_pcGeneration || !m_sendToPc) return;
+    tc::Message status;
+    status.set_type(tc::kNotificationHandshake);
+    // Control frames can overtake queued events on the WebSocket. Echo the
+    // desktop request, and invalidate events from before the last pause.
+    status.set_stream_id(std::to_string(m_pcRequest));
+    status.set_send_index(++m_stateRevision);
+    const char *mode = m_appOnly ? "app-only" : "syncing";
+    status.set_extra(!m_clientAuthed ? "offline" : !m_confirmed ? "pending" : m_reporting ? mode : "paused");
+    status.mutable_notification_handshake()->set_agent_version(m_agentVersion);
+    const auto bytes = status.SerializeAsString();
+    m_sendToPc(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), m_pcGeneration, true);
+}
+
+void NotificationRelay::SendControlLocked() {
+    ++m_revision;
+    m_confirmed = m_reporting = m_appOnly = false;
+    if (!m_clientAuthed || !m_clientSocket) return;
+    tc::Message control;
+    control.set_type(tc::kNotificationControl);
+    control.set_send_index(m_revision);
+    // Only IPC peers see this reply. PublishStateLocked builds fresh
+    // messages for the PC and never includes either proof.
+    control.set_extra(m_sessionToken.substr(64));
+    control.mutable_notification_control()->set_enable(m_enabled);
+    const auto data = control.SerializeAsString();
+    const auto len = static_cast<uint32_t>(data.size());
+    const uint8_t header[] = {uint8_t(len >> 24), uint8_t(len >> 16), uint8_t(len >> 8), uint8_t(len)};
+    try {
+        if (m_clientSocket->sendBytes(header, 4) == 4
+            && m_clientSocket->sendBytes(data.data(), static_cast<int>(len)) == static_cast<int>(len)) return;
+    } catch (const std::exception&) {}
+    try { m_clientSocket->shutdown(); } catch (...) {}
+}
 
 bool NotificationRelay::ReadExact(Poco::Net::StreamSocket& socket, uint8_t* buf, size_t len) {
     size_t received = 0;
@@ -275,9 +262,9 @@ std::string NotificationRelay::ReadTokenFile() {
     if (!in) {
         return {};
     }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    std::string token = ss.str();
+    char buffer[65];
+    in.read(buffer, sizeof buffer);
+    std::string token(buffer, static_cast<size_t>(in.gcount()));
     // Tolerate a trailing newline if the token was written with `echo` instead
     // of `echo -n`.
     while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) {
@@ -299,83 +286,11 @@ bool NotificationRelay::VerifyHandshake(const uint8_t* data, size_t len,
         return false;
     }
 
-    const std::string fileToken = ReadTokenFile();
-    if (fileToken.empty()) {
-        // No token provisioned: reject everything, but never crash.
-        LOGE("Token file %s missing/empty, rejecting agent", kTokenFilePath);
-        return false;
-    }
-    if (msg.notification_handshake().token() != fileToken) {
-        LOGE("Agent token mismatch, rejecting connection");
-        return false;
-    }
-    agentVersionOut = msg.notification_handshake().agent_version();
+    const auto &hello = msg.notification_handshake();
+    if (m_sessionToken.size() != 96 || hello.token() != m_sessionToken.substr(32, 32)
+        || ReadTokenFile() != m_sessionToken.substr(0, 32) || (hello.capabilities() & 3) != 3) return false;
+    agentVersionOut = hello.agent_version().substr(0, 32);
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// PC -> agent control path
-// ---------------------------------------------------------------------------
-
-bool NotificationRelay::SendControl(const uint8_t* data, size_t len) {
-    if (data == nullptr || len == 0 || len > kMaxFrameSize) {
-        LOGE("SendControl: invalid length %zu", len);
-        return false;
-    }
-
-    // Copy the socket under the lock, send outside it (same pattern as
-    // PocoWebsocketServer::SendLoop): a blocked sendBytes must not hold
-    // m_clientMutex, otherwise Stop()/connection-replacement would wait on it.
-    // If the socket is closed concurrently, sendBytes throws and we drop.
-    Poco::Net::StreamSocket socket;
-    {
-        std::lock_guard<std::mutex> lock(m_clientMutex);
-        if (!m_clientSocket || !m_clientAuthed) {
-            LOGW("SendControl dropped: no verified agent connected (%zu bytes)", len);
-            return false;
-        }
-        socket = *m_clientSocket;
-    }
-
-    uint8_t header[4];
-    header[0] = static_cast<uint8_t>((len >> 24) & 0xFF);
-    header[1] = static_cast<uint8_t>((len >> 16) & 0xFF);
-    header[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
-    header[3] = static_cast<uint8_t>(len & 0xFF);
-
-    // Raw TCP socket: concurrent sendBytes (here) / receiveBytes (client
-    // thread) on the same full-duplex socket is safe.
-    try {
-        size_t sent = 0;
-        while (sent < sizeof(header)) {
-            int n = socket.sendBytes(header + sent,
-                                     static_cast<int>(sizeof(header) - sent));
-            if (n <= 0) return false;
-            sent += static_cast<size_t>(n);
-        }
-        sent = 0;
-        while (sent < len) {
-            int n = socket.sendBytes(data + sent, static_cast<int>(len - sent));
-            if (n <= 0) return false;
-            sent += static_cast<size_t>(n);
-        }
-        LOGI("SendControl: %zu bytes written to agent", len);
-        return true;
-    } catch (const std::exception& e) {
-        LOGE("SendControl sendBytes failed: %s", e.what());
-        return false;
-    }
-}
-
-void NotificationRelay::CloseClientLocked() {
-    m_clientAuthed = false;
-    try {
-        m_clientSocket->shutdown();
-    } catch (...) {}
-    try {
-        m_clientSocket->close();
-    } catch (...) {}
-    m_clientSocket.reset();
-}
-
-}  // namespace scrcpy
+} // namespace scrcpy

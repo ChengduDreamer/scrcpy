@@ -22,22 +22,34 @@ namespace tc {
 	}
 
 	FileTransmitManager::~FileTransmitManager() {
+        OnConnectionLost();
 		file_operate_thread_->stop();
 		file_upload_thread_->stop();
 		file_download_thread_->stop();
 	}
+
+    void FileTransmitManager::CancelUpload(const std::string& id) {
+        if (id.empty() || !active_) return;
+        file_transmit_impl_->MarkUploadCancelled(id);
+        file_upload_thread_->post([this, id] {
+            if (active_) file_transmit_impl_->HandleCancelTransmit(id, false);
+        });
+    }
 
 	void FileTransmitManager::HandleFileTransmitMessage(const std::shared_ptr<tc::Message>& message) {
 		if (!message->has_file_trans_data_packet()) {
 			YK_LOGE("FileTransmitManager::HandleFileTransmitMessage error : msg !has_file_trans_data_packet");
 			return;
 		}
-		auto file_data_packet = message->file_trans_data_packet();
-		auto transmit_direction = file_data_packet.transmit_direction();
-
-		file_upload_thread_->post(std::move([=]() {
-			file_transmit_impl_->HandleUpload(message->device_id(), message->stream_id(), file_data_packet);
-		}));
+        const auto &packet = message->file_trans_data_packet();
+        if (packet.transmit_direction() != FileTransDataPacket::kUpload) return;
+        if (packet.transmit_state() == FileTransDataPacket::kCancel)
+            return CancelUpload(packet.task_id());
+        file_upload_thread_->post([this, message]() {
+            if (!active_) return;
+            file_transmit_impl_->HandleUpload(message->device_id(), message->stream_id(),
+                                              message->file_trans_data_packet(), message->extra() == "replace-existing");
+        });
 
 	}
 
@@ -51,11 +63,9 @@ namespace tc {
 		auto seq = msg->file_operate_sequence(); // 指令序号. 消息对应的操作完成以后，要将结果封装为消息反馈给客户端，还要将指令序号返回回去
 		if (operate.operate_type() == tc::FileOperateionsEvent::kGetFilesList) {
 			std::string path = operate.path_of_filelist();
-			YK_LOGI("[Android] HandleFileOperateMsg kGetFilesList seq={}, path={}, thread_tasks={}", seq, path, file_operate_thread_->size());
-			file_operate_thread_->post(std::move([=]() {
-				YK_LOGI("[Android] GetFilesList START seq={}, path={}", seq, path);
+			file_operate_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				auto get_files_list_res = file_operate_->GetFilesList(path);
-				YK_LOGI("[Android] GetFilesList END seq={}, path={}, ret={}, file_count={}", seq, path, std::get<0>(get_files_list_res), std::get<1>(get_files_list_res).size());
 				if (get_file_list_callback_) {
 					get_file_list_callback_(msg->stream_id(), seq, std::get<0>(get_files_list_res), std::get<1>(get_files_list_res), std::get<2>(get_files_list_res), path, std::get<3>(get_files_list_res));
 				}
@@ -63,7 +73,8 @@ namespace tc {
 		}
 		else if (operate.operate_type() == tc::FileOperateionsEvent::kRecursiveGetFilesList) {
 			std::string path = operate.path_of_filelist();
-			file_operate_thread_->post(std::move([=]() {
+			file_operate_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				auto get_files_list_res = file_operate_->RecursiveGetFilesList(path);
 				if (get_file_list_callback_) {
 					get_file_list_callback_(msg->stream_id(), seq, std::get<0>(get_files_list_res), std::get<1>(get_files_list_res), std::get<2>(get_files_list_res), path, std::get<3>(get_files_list_res));
@@ -72,7 +83,8 @@ namespace tc {
 		}
 		else if (operate.operate_type() == tc::FileOperateionsEvent::kDel) {
 			auto paths = operate.paths_of_del();
-			file_operate_thread_->post(std::move([=]() {
+			file_operate_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				std::vector<std::string> paths_vec;
 				for (auto& path : paths) {
 					paths_vec.emplace_back(path);
@@ -86,7 +98,8 @@ namespace tc {
 		}
 		else if (operate.operate_type() == tc::FileOperateionsEvent::kBatchCreateFolders) {
 			auto paths = operate.paths_of_create_folder();
-			file_operate_thread_->post(std::move([=]() {
+			file_operate_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				std::vector<std::string> error_paths;
 				std::string er_msg;
 				for (auto path : paths) {
@@ -103,7 +116,8 @@ namespace tc {
 		}
 		else if (operate.operate_type() == tc::FileOperateionsEvent::kCreateNewFolder) {
 			auto u8_parent_path = operate.path_of_create_new_folder();
-			file_operate_thread_->post(std::move([=]() {
+			file_operate_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				auto create_new_folder_res = file_operate_->CreateNewFolder(u8_parent_path);
 				if (create_new_folder_callback_) {
 					create_new_folder_callback_(msg->stream_id(), seq, std::get<0>(create_new_folder_res), u8_parent_path, std::get<1>(create_new_folder_res), std::get<2>(create_new_folder_res));
@@ -112,17 +126,19 @@ namespace tc {
 		}
 		else if (operate.operate_type() == tc::FileOperateionsEvent::kIsExists) {
 			auto u8_path = operate.path_of_judge_exists();
-			file_operate_thread_->post(std::move([=]() {
+			file_operate_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				auto exists_res = file_operate_->IsExists(u8_path);
 				if (judge_file_exists_callback_) {
-					judge_file_exists_callback_(msg->stream_id(), seq, u8_path, std::get<0>(exists_res), std::get<1>(exists_res), std::get<2>(exists_res));
+					judge_file_exists_callback_(msg->stream_id(), seq, u8_path, std::get<0>(exists_res), std::get<1>(exists_res), std::get<2>(exists_res), std::get<3>(exists_res));
 				}
 			}));
 		}
 		else if (operate.operate_type() == tc::FileOperateionsEvent::kRename) {
 			std::string u8_old_path = operate.path_of_rename();
 			std::string u8_new_name = operate.name_of_rename();
-			file_operate_thread_->post(std::move([=]() {
+			file_operate_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				auto rename_res = file_operate_->Rename(u8_old_path, u8_new_name);
 				if (rename_callback_) {
 					rename_callback_(msg->stream_id(), seq, std::get<0>(rename_res), u8_old_path, std::get<1>(rename_res), std::get<2>(rename_res));
@@ -133,7 +149,11 @@ namespace tc {
 			std::string download_path = operate.path_of_download();
 			std::string save_path = operate.path_of_save();
 			std::string task_id = operate.task_id();
-			file_download_thread_->post(std::move([=]() {
+            // Cancellation arrives on the dispatcher while a previous file
+            // may still own the only download worker.
+            if (!file_transmit_impl_->RegisterDownload(task_id)) return;
+			file_download_thread_->post(std::move([=, this]() {
+            if (!active_) return;
 				file_transmit_impl_->HandleDownload(msg->device_id(), msg->stream_id(), download_path, save_path, task_id);
 			}));
 		}
@@ -148,7 +168,7 @@ namespace tc {
 			// FIX-7 修复：PC 取消上传指令（防御性分支，实际取消上传主要靠数据包 kCancel 态）。
 			std::string task_id = operate.task_id();
 			YK_LOGI("[Android] HandleFileOperateMsg kCancelUpload task_id={}", task_id);
-			file_transmit_impl_->HandleCancelTransmit(task_id, false);
+            CancelUpload(task_id);
 		}
 	}
 
@@ -167,8 +187,8 @@ namespace tc {
 			YK_LOGE("FileTransmitManager::HandleFileTransDataPacketResponseMessage error : msg !has_file_trans_data_packet_response");
 			return;
 		}
-		auto file_trans_data_packet_resp = message->file_trans_data_packet_response();
-		file_transmit_impl_->HandleFileTransDataPacketResponse(message->stream_id(), file_trans_data_packet_resp);
+        file_transmit_impl_->HandleFileTransDataPacketResponse(message->file_trans_data_packet_response(),
+                                                               message->extra(), message->stream_id());
 	}
 
 	uint64_t FileTransmitManager::GetMaxSpeedBybitPerSecond() {
@@ -180,6 +200,7 @@ namespace tc {
 	}
 
 	void FileTransmitManager::OnConnectionLost() {
+        active_ = false;
 		if (file_transmit_impl_) {
 			file_transmit_impl_->OnConnectionLost();
 		}

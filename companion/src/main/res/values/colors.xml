@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="canvas">#F5F7FB</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="ink">#14223C</color>
+    <color name="body">#50627B</color>
+    <color name="faint">#596B84</color>
+    <color name="line">#E6EBF2</color>
+    <color name="blue">#145DDD</color>
+    <color name="blueAction">#145DDD</color>
+    <color name="hero">#E8F1FF</color>
+    <color name="heroEdge">#D7E8FF</color>
+    <color name="rule">#9EBFF4</color>
+    <color name="active">#037657</color>
+    <color name="paused">#A25310</color>
+    <color name="brand">#145DDD</color>
+    <bool name="light_system_bars">true</bool>
+</resources>

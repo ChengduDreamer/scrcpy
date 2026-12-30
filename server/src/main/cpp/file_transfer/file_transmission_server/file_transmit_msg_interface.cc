@@ -68,7 +68,6 @@ void FileTransmitMsgInterface::RegisterFileTransmitCallback() {
 	file_trans_manager_->RegGetFileListCallback([=, this](
 		const std::string& stream_id, int resp_seq, bool ret, std::vector<tc::FileDescInfo> file_infos, std::string error_msg, std::string target_path, std::string file_permission_path
 	) {
-		YK_LOGI("[Android] RegGetFileListCallback sending resp seq={}, target_path={}, ret={}, file_count={}", resp_seq, target_path, ret, file_infos.size());
 		auto message = std::make_shared<tc::Message>();
 		message->set_type(tc::kFileOperateRespGetFileList);
 		message->set_file_operate_resp_sequence(resp_seq);
@@ -136,11 +135,11 @@ void FileTransmitMsgInterface::RegisterFileTransmitCallback() {
 		// "GetFileList kFileOperateRespBatchCreateFolders post error."
     });
 
-	file_trans_manager_->RegJudgeFileExistsCallback([=, this](const std::string& stream_id, int resp_seq, std::string path, bool exists, uint64_t file_size, uint64_t file_date) {
+	file_trans_manager_->RegJudgeFileExistsCallback([=, this](const std::string& stream_id, int resp_seq, std::string path, bool exists, uint64_t file_size, uint64_t file_date, bool checked) {
 		auto message = std::make_shared<tc::Message>();
 		message->set_type(tc::kFileOperateRespExists);
 		message->set_file_operate_resp_sequence(resp_seq);
-		message->set_file_operate_resp_code(tc::RespCode::kRespCodeOk);
+		message->set_file_operate_resp_code(checked ? tc::kRespCodeOk : tc::kRespCodeError);
 		tc::FileOperateRespExists* resp = new tc::FileOperateRespExists();
 		resp->set_path(path);
 		resp->set_ret(exists);
@@ -178,13 +177,7 @@ void FileTransmitMsgInterface::RegisterFileTransmitCallback() {
 
 
 	file_trans_manager_->file_transmit_impl_->send_file_trans_data_packet_response_func_ = [=, this](const std::string& stream_id, std::shared_ptr<tc::Message> message) -> bool {
-        // auto buffer = ProtoAsData(message);
-		// 这里最好加个返回值判断
-        if (IsFileTransferEnabled()) {
-            // file_trans_plugin_->DispatchTargetFileTransferMessage(stream_id, buffer);
-			file_trans_plugin_->SendProtoMessage(stream_id, message);
-        }
-		return true;
+        return IsFileTransferEnabled() && file_trans_plugin_->SendProtoMessage(stream_id, std::move(message));
 	};
 
     // 下载开始
@@ -264,7 +257,7 @@ void FileTransmitMsgInterface::RegisterFileTransmitCallback() {
 		resp->set_msg_of_error(er_msg);
 		resp->set_ret(ret);
 		for (auto path : er_paths) {
-			YK_LOGE("no del path = {}", path);
+			YK_LOGE("File operation failed");
 			resp->add_paths_of_no_del(path);
 		}
 		message->set_allocated_file_operate_resp_del(resp);

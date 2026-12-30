@@ -16,6 +16,17 @@ import java.util.Arrays;
 public class ControlMessageReaderTest {
 
     @Test
+    public void testSessionControlMessagesAreOneByte() throws IOException {
+        byte[] packet = {100, 101, 102, 103, 104, 105, 106, 17};
+        ByteArrayInputStream bis = new ByteArrayInputStream(packet);
+        ControlMessageReader reader = new ControlMessageReader(bis);
+        for (byte type : packet) {
+            Assert.assertEquals(type, reader.read().getType());
+        }
+        Assert.assertEquals(-1, bis.read());
+    }
+
+    @Test
     public void testParseKeycodeEvent() throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         DataOutputStream dos = new DataOutputStream(bos);

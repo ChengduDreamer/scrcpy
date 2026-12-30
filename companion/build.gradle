@@ -8,8 +8,23 @@ android {
         applicationId "com.originpixel.mirror.agent"
         minSdkVersion 26
         targetSdkVersion 36
-        versionCode 1
-        versionName "1.0"
+        versionCode 4
+        versionName "1.3"
+    }
+    def signingEnv = ["ORIGINPIXEL_KEYSTORE", "ORIGINPIXEL_KEY_ALIAS", "ORIGINPIXEL_STORE_PASSWORD", "ORIGINPIXEL_KEY_PASSWORD"]
+    def canSign = signingEnv.every { System.getenv(it) }
+    if (signingEnv.any { System.getenv(it) } && !canSign) {
+        throw new GradleException("Incomplete companion signing environment")
+    }
+    signingConfigs {
+        if (canSign) {
+            production {
+                storeFile file(System.getenv("ORIGINPIXEL_KEYSTORE"))
+                keyAlias System.getenv("ORIGINPIXEL_KEY_ALIAS")
+                storePassword System.getenv("ORIGINPIXEL_STORE_PASSWORD")
+                keyPassword System.getenv("ORIGINPIXEL_KEY_PASSWORD")
+            }
+        }
     }
     buildTypes {
         debug {
@@ -17,6 +32,7 @@ android {
             minifyEnabled false
         }
         release {
+            if (canSign) signingConfig signingConfigs.production
             minifyEnabled false
         }
     }

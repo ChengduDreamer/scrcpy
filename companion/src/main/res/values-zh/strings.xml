@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">原点通知助手</string>
+    <string name="version">v%1$s</string>
+    <string name="permission_title">允许读取通知</string>
+    <string name="permission_hint">通知可能包含验证码。可先在下方隐藏内容，再到设置中允许「原点通知助手」读取通知。</string>
+    <string name="permission_hidden_hint">标题和正文会留在手机上。请在设置中允许「原点通知助手」读取通知，再返回本页。</string>
+    <string name="open_settings">打开系统设置</string>
+    <string name="settings_unavailable">请在系统设置中搜索「通知使用权」</string>
+    <string name="binding_title">等待系统连接</string>
+    <string name="binding_hint">已获得通知使用权。如果长时间没有连接，请在系统设置中重新开启权限。</string>
+    <string name="waiting_title">等待开启通知同步</string>
+    <string name="waiting_hint">在电脑上连接这台手机，再到原点投屏的「设置」里为它开启通知同步。</string>
+    <string name="active_title">正在同步通知</string>
+    <string name="active_hint">新通知会显示在已连接的电脑上。关闭下方开关，随时暂停发送。</string>
+    <string name="paused_title">本机已暂停同步</string>
+    <string name="paused_hint">即使电脑重新连接，也不会发送新通知。打开下方开关即可恢复。</string>
+    <string name="settings">同步设置</string>
+    <string name="permission">通知使用权</string>
+    <string name="granted">已允许</string>
+    <string name="denied">未允许</string>
+    <string name="computer">通知通道</string>
+    <string name="connected">已连接</string>
+    <string name="offline">未连接</string>
+    <string name="allow_sync">允许本机同步</string>
+    <string name="hide_content">隐藏通知内容</string>
+    <string name="privacy_hidden">只同步应用名、包名和时间，不发送标题和正文。</string>
+    <string name="active_hidden_hint">电脑只显示通知来源和时间。关闭「允许本机同步」可随时暂停。</string>
+    <string name="privacy">同步应用名、包名、时间、标题和正文，可能包含验证码。请只连接信任的电脑。</string>
+    <string name="status_channel">通知同步状态</string>
+    <string name="manage">点按管理通知同步</string>
+</resources>

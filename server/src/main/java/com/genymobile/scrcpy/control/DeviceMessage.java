@@ -6,6 +6,22 @@ public final class DeviceMessage {
     public static final int TYPE_ACK_CLIPBOARD = 1;
     public static final int TYPE_UHID_OUTPUT = 2;
 
+    public static final int TYPE_SHOW_TOUCHES = 100;
+    public static final int TYPE_CLIPBOARD_REPLY = 101;
+
+    public static DeviceMessage createClipboardReply(String text) {
+        DeviceMessage event = createClipboard(text);
+        event.type = TYPE_CLIPBOARD_REPLY;
+        return event;
+    }
+
+    public static DeviceMessage createShowTouches(int state) {
+        DeviceMessage event = new DeviceMessage();
+        event.type = TYPE_SHOW_TOUCHES;
+        event.id = state;
+        return event;
+    }
+
     private int type;
     private String text;
     private long sequence;

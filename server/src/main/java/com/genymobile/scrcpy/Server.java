@@ -25,6 +25,7 @@ import com.genymobile.scrcpy.video.SurfaceEncoder;
 import com.genymobile.scrcpy.video.VideoSource;
 
 import android.annotation.SuppressLint;
+import android.net.LocalServerSocket;
 import android.os.Build;
 import android.os.Looper;
 
@@ -38,7 +39,7 @@ public final class Server {
 
     public static final String SERVER_PATH;
 
-    // 须与 PC 端 QtScrcpy/QtScrcpy/ui/phone_widget.cpp 中 kMirrorWebSocketPort 保持一致
+    // Device-side port. The PC allocates a separate ephemeral adb forward per session.
     private static final int MIRROR_WEBSOCKET_PORT = 29747;
 
     static {
@@ -90,11 +91,6 @@ public final class Server {
         }
 
         CleanUp cleanUp = null;
-
-        if (options.getCleanup()) {
-            cleanUp = CleanUp.start(options);
-        }
-
         int scid = options.getScid();
         boolean tunnelForward = options.isTunnelForward();
         boolean control = options.getControl();
@@ -106,8 +102,15 @@ public final class Server {
 
         List<AsyncProcessor> asyncProcessors = new ArrayList<>();
 
-        DesktopConnection connection = DesktopConnection.open(scid, tunnelForward, video, audio, control, sendDummyByte);
+        boolean mirrorStarted = false;
+        DesktopConnection connection;
+        try (MirrorSession.Opening deadline = MirrorSession.managed(options) ? new MirrorSession.Opening() : null) {
+            connection = DesktopConnection.open(scid, tunnelForward, video, audio, control, sendDummyByte);
+        }
         try {
+            if (options.getCleanup()) {
+                cleanUp = CleanUp.start(options);
+            }
             if (options.getSendDeviceMeta()) {
                 connection.sendDeviceMeta(Device.getDeviceName());
             }
@@ -170,15 +173,19 @@ public final class Server {
                 });
             }
 
-            // to do: test
-            //NativeBridge.startHttpServer(18080);
-            NativeBridge.startWebSocketServer(MIRROR_WEBSOCKET_PORT);
-            Ln.i("WebSocket server started, entering Looper.loop()");
+            mirrorStarted = NativeBridge.tryStart(options, MIRROR_WEBSOCKET_PORT);
+            MirrorSession.removeStagedFiles(false);
+            Ln.i(mirrorStarted ? "Mirror extensions ready" : "Mirror extensions unavailable, video remains active");
             Looper.loop(); // interrupted by the Completion implementation
             Ln.i("Looper.loop() returned, server shutting down");
         } finally {
-            Ln.i("Server finally block: stopping WebSocket, cleaning up");
-            NativeBridge.stopWebSocketServer();
+            if (mirrorStarted) {
+                try {
+                    NativeBridge.stopWebSocketServer();
+                } catch (LinkageError | RuntimeException e) {
+                    Ln.w("Mirror extensions did not stop cleanly");
+                }
+            }
 
             if (cleanUp != null) {
                 cleanUp.interrupt();
@@ -285,10 +292,15 @@ public final class Server {
             return;
         }
 
-        try {
-            scrcpy(options);
+        boolean managed = MirrorSession.managed(options);
+        try (LocalServerSocket lease = managed ? MirrorSession.acquire() : null) {
+            if (!managed || lease != null) {
+                scrcpy(options);
+            }
         } catch (ConfigurationException e) {
             // Do not print stack trace, a user-friendly error-message has already been logged
+        } finally {
+            MirrorSession.removeStagedFiles(true);
         }
     }
 }

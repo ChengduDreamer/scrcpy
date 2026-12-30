@@ -21,7 +21,7 @@ namespace tc {
 
 		using BatchCreateFoldersCallbackFuncType = std::function<void(const std::string& stream_id, int resp_seq, std::vector<std::string> no_created_paths, std::string error_msg)>;
 
-		using JudgeFileExistsCallbackFuncType = std::function<void(const std::string& stream_id, int resp_seq, std::string path, bool exists, uint64_t file_size, uint64_t file_date)>;
+		using JudgeFileExistsCallbackFuncType = std::function<void(const std::string& stream_id, int resp_seq, std::string path, bool exists, uint64_t file_size, uint64_t file_date, bool checked)>;
 
 		using RemoveCallbackFuncType = std::function<void(const std::string& stream_id, int resp_seq, bool ret, std::vector<std::string> no_remove_paths, std::string error_msg)>;
 
@@ -73,8 +73,10 @@ namespace tc {
 		uint64_t GetMaxSpeedBybitPerSecond();
 
 		// 文件上传相关
-		std::shared_ptr<FileTransmitImpl> file_transmit_impl_;
+		std::atomic<bool> active_{true};
+        std::shared_ptr<FileTransmitImpl> file_transmit_impl_;
 	private:
+        void CancelUpload(const std::string& id);
 		// 文件操作指令相关
 		std::shared_ptr<FileOperate> file_operate_ = nullptr;
 

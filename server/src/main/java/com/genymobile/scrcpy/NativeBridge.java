@@ -6,10 +6,18 @@ package com.genymobile.scrcpy;
  */
 public final class NativeBridge {
 
-    static {
-        //System.loadLibrary("scrcpy_native");
-
-        System.load("/data/local/tmp/libscrcpy_native.so");
+    public static boolean tryStart(Options options, int port) {
+        String path = options.getMirrorNativePath();
+        String session = options.getMirrorSession();
+        if (path == null || !path.startsWith("/") || session == null || !session.matches("[0-9a-f]{160}")) {
+            return false;
+        }
+        try {
+            System.load(path);
+            return startWebSocketServerV3(port, session, options.getMirrorNotifications());
+        } catch (LinkageError | RuntimeException e) {
+            return false; // optional extension, including wrong ABI or stale JNI version
+        }
     }
 
     // Echo the input string back
@@ -34,7 +42,7 @@ public final class NativeBridge {
     public static native boolean isHttpServerRunning();
 
     // Poco WebSocket server (binary/text echo; for QtScrcpy channel)
-    public static native boolean startWebSocketServer(int port);
+    private static native boolean startWebSocketServerV3(int port, String session, boolean notifications);
 
     public static native void stopWebSocketServer();
 

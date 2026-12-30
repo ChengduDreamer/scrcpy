@@ -8,6 +8,7 @@ import com.genymobile.scrcpy.util.Ln;
 
 import android.media.MediaCodec;
 import android.os.Build;
+import android.os.Process;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -69,6 +70,13 @@ public final class AudioRawRecorder implements AsyncProcessor {
         thread = new Thread(() -> {
             boolean fatalError = false;
             try {
+                // Capture shares CPU time with video encoding and file workers.
+                // Some ROMs disallow elevating the shell's audio thread.
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+                } catch (IllegalArgumentException | SecurityException e) {
+                    Ln.d("Using the default audio capture thread priority");
+                }
                 record();
             } catch (AudioCaptureException e) {
                 // Do not print stack trace, a user-friendly error-message has already been logged

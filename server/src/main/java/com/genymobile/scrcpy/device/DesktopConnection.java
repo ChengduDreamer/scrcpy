@@ -125,30 +125,45 @@ public final class DesktopConnection implements Closeable {
         return controlSocket;
     }
 
-    public void shutdown() throws IOException {
-        if (videoSocket != null) {
-            videoSocket.shutdownInput();
-            videoSocket.shutdownOutput();
+    public void shutdown() {
+        // A dead peer may reject shutdown on just one stream. Always wake
+        // the other reader/writer threads before joining them.
+        shutdownSocket(videoSocket);
+        shutdownSocket(audioSocket);
+        shutdownSocket(controlSocket);
+    }
+
+    private static void shutdownSocket(LocalSocket socket) {
+        if (socket == null) {
+            return;
         }
-        if (audioSocket != null) {
-            audioSocket.shutdownInput();
-            audioSocket.shutdownOutput();
+        try {
+            socket.shutdownInput();
+        } catch (IOException ignored) {
+            // The peer may have closed its end already.
         }
-        if (controlSocket != null) {
-            controlSocket.shutdownInput();
-            controlSocket.shutdownOutput();
+        try {
+            socket.shutdownOutput();
+        } catch (IOException ignored) {
+            // Continue shutting down the remaining sockets.
         }
     }
 
     public void close() throws IOException {
-        if (videoSocket != null) {
-            videoSocket.close();
-        }
-        if (audioSocket != null) {
-            audioSocket.close();
-        }
-        if (controlSocket != null) {
-            controlSocket.close();
+        try {
+            if (videoSocket != null) {
+                videoSocket.close();
+            }
+        } finally {
+            try {
+                if (audioSocket != null) {
+                    audioSocket.close();
+                }
+            } finally {
+                if (controlSocket != null) {
+                    controlSocket.close();
+                }
+            }
         }
     }
 

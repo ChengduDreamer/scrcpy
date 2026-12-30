@@ -16,8 +16,11 @@
 JavaVM *g_jvm = nullptr;
 
 static scrcpy::HttpServer g_httpServer;
-static scrcpy::PocoWebsocketServer g_wsServer;
+// Connection callbacks are serialized with data callbacks by the WS server.
+// Each connection owns a fresh plugin, its worker queues and response sender.
+static std::unique_ptr<tc::FileTransferPlugin> g_filePlugin;
 static scrcpy::NotificationRelay g_notificationRelay;
+static scrcpy::PocoWebsocketServer g_wsServer;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /* reserved */) {
     g_jvm = vm;
@@ -27,30 +30,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /* reserved */) {
     // thread's class loader sees the server classes.
     if (JNIEnv *env = GetJniEnv()) {
         CacheMediaScannerJni(env);
+        CacheUploadCleanupJni(env);
     }
 
-    try {
-        auto* plugin = static_cast<tc::FileTransferPlugin*>(GetInstance());
-        plugin->Create([](const std::string& stream_id,
-                          const std::vector<uint8_t>& data) -> bool {
-            (void)stream_id;
-            if (!g_wsServer.HasConnection()) {
-                LOGE("SendProtoMessage: no WebSocket connection");
-                return false;
-            }
-            return g_wsServer.SendBinary(data.data(), data.size());
-        });
-    } catch (const std::exception& e) {
-        LOGE("JNI_OnLoad: plugin->Create failed: %s", e.what());
-        return JNI_ERR;
-    } catch (...) {
-        LOGE("JNI_OnLoad: plugin->Create failed: unknown exception");
-        return JNI_ERR;
-    }
-
-    // Capture plugin pointer to avoid repeated GetInstance() calls
-    auto* plugin = static_cast<tc::FileTransferPlugin*>(GetInstance());
-    g_wsServer.SetOnBinaryMessage([plugin](const uint8_t* data, size_t len) {
+    g_wsServer.SetOnBinaryMessage([](const uint8_t* data, size_t len) {
+        auto *plugin = g_filePlugin.get();
         auto msg = std::make_shared<tc::Message>();
         if (!msg->ParseFromArray(data, static_cast<int>(len))) {
             LOGE("Failed to parse proto message");
@@ -60,6 +44,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /* reserved */) {
 
         // Application-layer heartbeat. Avoids POCO WebSocket PING/PONG which has
         // been observed to put some clients into a tight receive-loop spin.
+        if (type == tc::kNotificationControl && msg->has_notification_control()) {
+            g_notificationRelay.SetEnabled(msg->notification_control().enable(), msg->send_index());
+            return;
+        }
+        if (!plugin) return;
         if (type == tc::kHeartBeat) {
             auto resp = std::make_shared<tc::Message>();
             resp->set_type(tc::kOnHeartBeat);
@@ -75,32 +64,27 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /* reserved */) {
         // File transfer messages: enum 260-320 (// file transfer begin ~ end)
         if (type >= tc::kFileOperationEvent && type <= tc::kFileTransSaveFileException) {
             plugin->OnMessage(msg);
-        } else if (type == tc::kNotificationControl) {
-            // PC -> agent APK: forward the raw envelope bytes over the relay
-            // IPC; the relay re-frames them (4B BE length) for the APK.
-            g_notificationRelay.SendControl(data, len);
         } else {
             LOGI("Ignored non-file-transfer message type: %d", static_cast<int>(type));
         }
     });
 
-    g_wsServer.SetOnConnectionStateChanged([plugin](bool connected) {
+    g_wsServer.SetOnConnectionStateChanged([](bool connected) {
+        g_notificationRelay.SetChannel(connected ? g_wsServer.Generation() : 0);
         if (!connected) {
-            LOGI("WebSocket disconnected, cancelling file transfers");
-            plugin->OnConnectionLost();
-        } else {
-            LOGI("WebSocket connected");
+            if (g_filePlugin) g_filePlugin->OnConnectionLost();
+            g_filePlugin.reset();
+            return;
         }
+        auto plugin = std::make_unique<tc::FileTransferPlugin>();
+        const auto generation = g_wsServer.Generation();
+        if (plugin->Create([generation](const std::string& data, bool priority) {
+                return g_wsServer.SendBinary(data.data(), data.size(), generation, priority);
+            })) g_filePlugin = std::move(plugin);
     });
 
-    // Notification relay: forward verified agent frames to the PC over the
-    // existing WebSocket channel. No WS connection -> drop (relay logs it,
-    // throttled).
-    g_notificationRelay.SetSendToPcHandler([](const uint8_t* data, size_t len) {
-        if (!g_wsServer.HasConnection()) {
-            return false;
-        }
-        return g_wsServer.SendBinary(data, len);
+    g_notificationRelay.SetSendToPcHandler([](const uint8_t* data, size_t len, uint64_t generation, bool status) {
+        return g_wsServer.SendBinary(data, len, generation, status);
     });
 
     return JNI_VERSION_1_6;
@@ -177,24 +161,29 @@ Java_com_genymobile_scrcpy_NativeBridge_isHttpServerRunning(
 // ---------------------------------------------------------------------------
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_genymobile_scrcpy_NativeBridge_startWebSocketServer(
-    JNIEnv * /*env*/, jclass /*clazz*/, jint port) {
-    bool ok = g_wsServer.Start(port);
-    LOGI("===>0 startWebSocketServer(%d): %s", port, ok ? "started" : "failed");
-    // Notification relay shares the WebSocket server's lifecycle (Server.java
-    // starts/stops both through this single JNI pair). A relay failure must
-    // not break mirroring, so it is logged but not propagated.
-    bool relayOk = g_notificationRelay.Start();
-    LOGI("startNotificationRelay: %s", relayOk ? "started" : "failed");
-    return ok ? JNI_TRUE : JNI_FALSE;
+Java_com_genymobile_scrcpy_NativeBridge_startWebSocketServerV3(
+        JNIEnv *env, jclass, jint port, jstring session, jboolean notifications) {
+    if (!session) return JNI_FALSE;
+    const char *chars = env->GetStringUTFChars(session, nullptr);
+    if (!chars) return JNI_FALSE;
+    std::string secret(chars);
+    env->ReleaseStringUTFChars(session, chars);
+    if (secret.size() != 160 || g_wsServer.IsRunning()) return JNI_FALSE;
+    g_notificationRelay.SetSessionToken(secret.substr(64));
+    if (notifications) g_notificationRelay.Start();
+    if (!g_wsServer.Start(port, secret.substr(0, 64))) {
+        g_notificationRelay.ClearSession();
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_genymobile_scrcpy_NativeBridge_stopWebSocketServer(
     JNIEnv * /*env*/, jclass /*clazz*/) {
     LOGI("stopWebSocketServer");
-    g_notificationRelay.Stop();
     g_wsServer.Stop();
+    g_notificationRelay.ClearSession();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

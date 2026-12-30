@@ -1,4 +1,5 @@
 #include "poco_websocket_server.h"
+#include <algorithm>
 
 #include <android/log.h>
 
@@ -25,7 +26,6 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
-#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
 
 namespace scrcpy {
 
@@ -66,8 +66,7 @@ public:
 constexpr std::size_t kMaxReassembledMessage = 64 * 1024 * 1024;
 
 // Handle binary/text *messages* (possibly fragmented); PING->PONG; CLOSE ends.
-// ALL sendFrame calls go through the server's send queue to ensure
-// receiveFrame and sendFrame never run concurrently on the same socket.
+// There is one reader and one independent writer per connection.
 // Text messages are ignored (no echo).
 class WebSocketRequestHandler : public Poco::Net::HTTPRequestHandler {
 public:
@@ -86,11 +85,13 @@ public:
 
         try {
             LOGI("WebSocketRequestHandler: constructing WebSocket (performing handshake)");
+            response.set("X-OriginPixel-Reply-V3", m_server->SessionReply());
             WebSocket ws(request, response);
             constexpr int kMaxPayload = 64 * 1024 * 1024;
             ws.setMaxPayloadSize(kMaxPayload);
             // Detect silent client disconnects: if no frame arrives within 60s,
             // receiveFrame throws TimeoutException and the handler exits cleanly.
+            ws.setSendTimeout(Poco::Timespan(3, 0));
             ws.setReceiveTimeout(Poco::Timespan(60, 0));
             LOGI("WebSocket client connected: %s, URI: %s, method: %s",
                  request.clientAddress().toString().c_str(),
@@ -101,12 +102,11 @@ public:
             class ConnectionGuard {
             public:
                 ConnectionGuard(PocoWebsocketServer* s, const WebSocket& w) : m_server(s), m_ws(w) {
-                    if (m_server) {
-                        m_server->AddConnection(m_ws);
-                    }
+                    generation = m_server->AddConnection(m_ws);
                 }
+                uint64_t generation = 0;
                 ~ConnectionGuard() {
-                    if (m_server) {
+                    if (generation) {
                         m_server->RemoveConnection(m_ws);
                     }
                 }
@@ -117,6 +117,7 @@ public:
                 const WebSocket& m_ws;
             };
             ConnectionGuard guard(m_server, ws);
+            if (!guard.generation) return;
 
             Poco::Buffer<char> frameBuf(0);
             Poco::Buffer<char> messageAccum(0);
@@ -148,14 +149,12 @@ public:
                 const int op = flags & WebSocket::FRAME_OP_BITMASK;
                 const bool fin =
                     (flags & WebSocket::FRAME_FLAG_FIN) != 0;
-                LOGD("Received frame: op=0x%x, fin=%d, payload=%d bytes", op, fin, n);
 
                 if (op == WebSocket::FRAME_OP_CLOSE) {
                     LOGI("Received CLOSE frame from client");
                     break;
                 }
                 if (op == WebSocket::FRAME_OP_PING) {
-                    LOGD("Received PING frame, payload=%d bytes", n);
                     // Route PONG response through the send queue to avoid
                     // concurrent sendFrame/receiveFrame on the same socket.
                     if (m_server) {
@@ -166,7 +165,7 @@ public:
                                 reinterpret_cast<const uint8_t*>(frameBuf.begin()) + n);
                         }
                         // PONG via send queue; negligible latency is acceptable.
-                        m_server->SendPong(std::move(pong));
+                        m_server->SendPong(std::move(pong), guard.generation);
                     }
                     continue;
                 }
@@ -200,13 +199,11 @@ public:
                     // 如果是最后一个分片（FIN=1），消息完整了
                     if (fin) {
                         if (messageOpcode == WebSocket::FRAME_OP_BINARY && m_server) {
-                            LOGD("Complete BINARY message assembled: %zu bytes, enqueue to WorkLoop",
-                                 messageAccum.size());
                             // 把重组后的完整二进制消息交给 WorkLoop 去解析 protobuf
                             std::vector<uint8_t> data(
                                 reinterpret_cast<const uint8_t*>(messageAccum.begin()),
                                 reinterpret_cast<const uint8_t*>(messageAccum.begin()) + messageAccum.size());
-                            m_server->EnqueueWork(std::move(data));
+                            m_server->EnqueueWork(std::move(data), guard.generation);
                         }
                         // Text 消息直接忽略（本项目只用 Binary 传 protobuf）
                         // Text messages are ignored (no echo)
@@ -233,12 +230,10 @@ public:
                     }
                     if (fin) {
                         if (messageOpcode == WebSocket::FRAME_OP_BINARY && m_server) {
-                            LOGD("Complete BINARY message assembled: %zu bytes, enqueue to WorkLoop",
-                                 messageAccum.size());
                             std::vector<uint8_t> data(
                                 reinterpret_cast<const uint8_t*>(messageAccum.begin()),
                                 reinterpret_cast<const uint8_t*>(messageAccum.begin()) + messageAccum.size());
-                            m_server->EnqueueWork(std::move(data));
+                            m_server->EnqueueWork(std::move(data), guard.generation);
                         }
                         // Text messages are ignored (no echo)
                         messageOpcode = -1;
@@ -296,6 +291,8 @@ public:
             LOGI("WsHandlerFactory: rejecting non-WebSocket request (Upgrade missing or not 'websocket')");
             return new NotFoundHandler();
         }
+        if (!m_server->AcceptsSession(request.get("X-OriginPixel-Session-V3", "")) || m_server->HasConnection())
+            return new NotFoundHandler();
         if (!IsAllowedWebSocketPath(request.getURI())) {
             LOGI("WebSocket upgrade ignored (path mismatch): %s (need %s)",
                  request.getURI().c_str(), kWebSocketPath);
@@ -321,12 +318,11 @@ PocoWebsocketServer::~PocoWebsocketServer() { Stop(); }
 
 // ---------------------------------------------------------------------------
 // Send thread (server-lifetime): exclusively calls sendFrame on the active
-// WebSocket. This prevents concurrent read/write on the same socket object.
+// WebSocket. Reads continue on the handler thread even during a blocked send.
 // Handles both BINARY data and PONG control frames.
 // ---------------------------------------------------------------------------
 void PocoWebsocketServer::SendLoop() {
     LOGI("Send thread started");
-    int consecutiveErrors = 0;
     while (true) {
         SendItem item;
         {
@@ -338,11 +334,10 @@ void PocoWebsocketServer::SendLoop() {
                 break;
             }
             item = std::move(m_sendQueue.front());
-            m_sendQueue.pop();
+            m_sendQueue.pop_front();
             // 对称性修复：腾出队列空间后唤醒可能因背压阻塞在 SendBinary 的生产者。
             // 否则若队列曾触达 kMaxSendQueueSize 上限，SendBinary 会因无人 notify 而长眠
-            // （当前被 HandleDownload 的 180 包背压窗口屏蔽，不会触达，但此处保持健壮）。
-            m_sendCv.notify_one();
+            m_sendCv.notify_all();
         }
 
         // NEW-2 修复（+ ISSUE-4）：sendFrame 不再持有 m_connectionMutex。
@@ -353,7 +348,7 @@ void PocoWebsocketServer::SendLoop() {
         std::optional<Poco::Net::WebSocket> conn;
         {
             std::lock_guard<std::mutex> connLock(m_connectionMutex);
-            if (!m_connection) {
+            if (!m_connection || (!item.isClose && item.generation != m_generation)) {
                 continue;  // No active connection, discard
             }
             conn = m_connection;  // 拷贝，持有 impl 引用，sendFrame 期间连接不会被释放
@@ -367,33 +362,22 @@ void PocoWebsocketServer::SendLoop() {
                     static_cast<int>(Poco::Net::WebSocket::FRAME_OP_CLOSE));
                 break;  // graceful exit after CLOSE
             }
-            if (item.isPong) {
-                LOGD("SendLoop sending PONG, payload=%zu bytes", item.data.size());
-                conn->sendFrame(
-                    item.data.data(), static_cast<int>(item.data.size()),
-                    static_cast<int>(Poco::Net::WebSocket::FRAME_FLAG_FIN) |
-                    static_cast<int>(Poco::Net::WebSocket::FRAME_OP_PONG));
-            } else {
-                LOGD("SendLoop sending BINARY, payload=%zu bytes", item.data.size());
-                conn->sendFrame(
-                    item.data.data(), static_cast<int>(item.data.size()),
-                    Poco::Net::WebSocket::FRAME_BINARY);
-            }
-            consecutiveErrors = 0;
+            const int flags = item.isPong
+                ? static_cast<int>(Poco::Net::WebSocket::FRAME_FLAG_FIN) | static_cast<int>(Poco::Net::WebSocket::FRAME_OP_PONG)
+                : static_cast<int>(Poco::Net::WebSocket::FRAME_BINARY);
+            const int size = static_cast<int>(item.data.size());
+            const int sent = conn->sendFrame(item.data.data(), size, flags);
+            if (sent == size) continue;
+            LOGE("Incomplete WebSocket frame: %d/%d bytes", sent, size);
+        } catch (const Poco::Exception& e) {
+            LOGE("WebSocket write failed: %s code=%d bytes=%zu", e.name(), e.code(), item.data.size());
         } catch (const std::exception& e) {
             LOGE("SendLoop sendFrame failed: %s", e.what());
-            if (++consecutiveErrors >= 3) {
-                LOGE("SendLoop consecutive errors, resetting connection");
-                {
-                    std::lock_guard<std::mutex> connLock(m_connectionMutex);
-                    m_connection.reset();
-                }
-                // Notify outside the lock to avoid re-entrant deadlock if the
-                // callback calls back into this class (e.g. SendBinary).
-                NotifyConnectionState(false);
-                consecutiveErrors = 0;
-            }
         }
+        // A partial frame cannot be followed by a new one. Only retire the
+        // failed socket, even if its handler has already accepted a successor.
+        try { conn->Poco::Net::StreamSocket::shutdown(); } catch (...) {}
+        RemoveConnection(*conn);
     }
     LOGI("Send thread stopped");
 }
@@ -406,27 +390,21 @@ void PocoWebsocketServer::SendLoop() {
 void PocoWebsocketServer::WorkLoop() {
     LOGI("Work thread started");
     while (true) {
-        std::vector<uint8_t> data;
+        WorkItem item;
         {
             std::unique_lock<std::mutex> lock(m_workMutex);
-            m_workCv.wait(lock, [this] {
-                return !m_workQueue.empty() || !m_running;
-            });
-            if (!m_running && m_workQueue.empty()) {
-                break;  // 没活干且服务器停了，退出
-            }
-            data = std::move(m_workQueue.front());
+            m_workCv.wait(lock, [this] { return !m_workQueue.empty() || !m_running; });
+            if (!m_running) break;
+            item = std::move(m_workQueue.front());
             m_workQueue.pop();
         }
-
-        // 调用回调：解析 protobuf，分发到文件传输模块
-        if (m_onBinaryMessage) {
-            LOGD("WorkLoop processing binary message: %zu bytes", data.size());
-            try {
-                m_onBinaryMessage(data.data(), data.size());
-            } catch (const std::exception& e) {
-                LOGE("WorkLoop handler exception: %s", e.what());
-            }
+        m_workCv.notify_all();
+        std::lock_guard dispatch(m_dispatchMutex);
+        if (item.generation != m_generation || !m_running || !m_onBinaryMessage) continue;
+        try {
+            m_onBinaryMessage(item.data.data(), item.data.size());
+        } catch (const std::exception&) {
+            LOGE("WorkLoop handler failed");
         }
     }
     LOGI("Work thread stopped");
@@ -435,70 +413,41 @@ void PocoWebsocketServer::WorkLoop() {
 // ---------------------------------------------------------------------------
 // Public API: EnqueueWork (called by handler thread)
 // ---------------------------------------------------------------------------
-void PocoWebsocketServer::EnqueueWork(std::vector<uint8_t> data) {
-    {
-        std::unique_lock<std::mutex> lock(m_workMutex);
-        // 如果队列满了，阻塞等待（背压）
-        auto enqueue_enter = std::chrono::steady_clock::now();
-        m_workCv.wait(lock, [this] {
-            return m_workQueue.size() < kMaxWorkQueueSize || !m_running;
-        });
-        if (!m_running) {
-            // [DIAG] 关键丢弃点：服务器停止时丢弃待入队消息。若传输中频现此日志，
-            // 说明断连发生在传输过程中，对应 task 会由 OnConnectionLost 清理。
-            LOGW("EnqueueWork DROPPED(reason=server_stopped) data_size=%zu, queue_depth=%zu/%zu",
-                 data.size(), m_workQueue.size(), kMaxWorkQueueSize);
-            return;
-        }
-        // [DIAG] 记录背压等待耗时与队列深度。若 wait_ms 持续 >0 且 queue_depth 接近上限，
-        // 说明 WorkLoop 消费速度跟不上 WebSocket 接收速度，是"上传丢包"的可能根因之一：
-        // handler 线程被阻塞在 EnqueueWork，不再从 socket 读帧 → TCP 接收窗口满 →
-        // 对端 sendFrame 阻塞/超时 → 发送侧 SEND_FAIL(TIMEOUT)。
-        auto enqueue_exit = std::chrono::steady_clock::now();
-        auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(enqueue_exit - enqueue_enter).count();
-        if (wait_ms > 0) {
-            LOGW("EnqueueWork BACKPRESSURE wait_ms=%lld, data_size=%zu, queue_depth=%zu/%zu",
-                 static_cast<long long>(wait_ms), data.size(), m_workQueue.size(), kMaxWorkQueueSize);
-        }
-        // 把数据放入工作队列
-        m_workQueue.push(std::move(data));
-        LOGD("EnqueueWork: %zu bytes, queue depth %zu/%zu",
-             data.size(), m_workQueue.size(), kMaxWorkQueueSize);
-    }
-    // 唤醒 Work 线程："有新活了！"
-    m_workCv.notify_one();
+void PocoWebsocketServer::EnqueueWork(std::vector<uint8_t> data, uint64_t generation) {
+    std::unique_lock lock(m_workMutex);
+    m_workCv.wait(lock, [&] {
+        return m_workQueue.size() < kMaxWorkQueueSize || !m_running || generation != m_generation;
+    });
+    if (!m_running || generation != m_generation) return;
+    m_workQueue.push({std::move(data), generation});
+    lock.unlock();
+    m_workCv.notify_all();
 }
 
-// ---------------------------------------------------------------------------
-// Public API: SendPong (called by handler thread for PING responses)
-// Routes PONG through the send queue so handler never calls sendFrame.
-// ---------------------------------------------------------------------------
-void PocoWebsocketServer::SendPong(std::vector<uint8_t> payload) {
-    {
-        std::lock_guard<std::mutex> lock(m_sendMutex);
-        if (!m_running) {
-            return;
-        }
-        if (m_sendQueue.size() >= kMaxSendQueueSize) {
-            LOGW("Send queue full, dropping PONG");
-            return;
-        }
-        SendItem item;
-        item.isPong = true;
-        item.data = std::move(payload);
-        m_sendQueue.push(std::move(item));
-    }
-    m_sendCv.notify_one();
+void PocoWebsocketServer::SendPong(std::vector<uint8_t> payload, uint64_t generation) {
+    std::lock_guard lock(m_sendMutex);
+    if (!m_running || generation != m_generation || m_sendQueue.size() >= kMaxSendQueueSize) return;
+    SendItem item;
+    item.isPong = true;
+    item.priority = true;
+    item.generation = generation;
+    item.data = std::move(payload);
+    m_sendQueue.push_front(std::move(item));
+    m_sendCv.notify_all();
 }
 
 // ===========================================================================
 // Start / Stop
 // ===========================================================================
 
-bool PocoWebsocketServer::Start(int port) {
-    if (m_running) {
-        return true;
-    }
+bool PocoWebsocketServer::AcceptsSession(const std::string &session) const {
+    return m_running && session.size() == 32 && m_session.compare(0, 32, session) == 0;
+}
+
+bool PocoWebsocketServer::Start(int port, std::string session) {
+    if (m_running) return session == m_session;
+    if (session.size() != 64) return false;
+    m_session = std::move(session);
 
     try {
         // Bind to loopback only: PC reaches the server via `adb forward`, so
@@ -532,7 +481,7 @@ bool PocoWebsocketServer::Start(int port) {
         LOGE("Poco WebSocket server start failed: %s", e.what());
         m_running = false;
         // Stop threads if they were started
-        m_sendCv.notify_one();
+        m_sendCv.notify_all();
         m_workCv.notify_one();
         if (m_sendThread.joinable()) m_sendThread.join();
         if (m_workThread.joinable()) m_workThread.join();
@@ -553,10 +502,11 @@ void PocoWebsocketServer::Stop() {
     {
         std::lock_guard<std::mutex> lock(m_sendMutex);
         SendItem item;
+        m_sendQueue.clear();
         item.isClose = true;
-        m_sendQueue.push(std::move(item));
+        m_sendQueue.push_back(std::move(item));
     }
-    m_sendCv.notify_one();
+    m_sendCv.notify_all();
 
     // 2. Close the socket BEFORE joining SendLoop. If SendLoop is blocked in
     //    sendFrame() on a dead/stalled peer, closing the socket unblocks it and
@@ -594,12 +544,12 @@ void PocoWebsocketServer::Stop() {
     // 6. Clear residual queues
     {
         std::lock_guard<std::mutex> lock(m_sendMutex);
-        std::queue<SendItem> empty;
+        std::deque<SendItem> empty;
         m_sendQueue.swap(empty);
     }
     {
         std::lock_guard<std::mutex> lock(m_workMutex);
-        std::queue<std::vector<uint8_t>> empty;
+        std::queue<WorkItem> empty;
         m_workQueue.swap(empty);
     }
 
@@ -616,6 +566,7 @@ void PocoWebsocketServer::Stop() {
         NotifyConnectionState(false);
     }
 
+    m_session.clear();
     LOGI("Poco WebSocket server stopped");
 }
 
@@ -624,32 +575,25 @@ bool PocoWebsocketServer::IsRunning() const { return m_running; }
 // ===========================================================================
 // SendBinary: non-blocking enqueue for the send thread
 // ===========================================================================
-bool PocoWebsocketServer::SendBinary(const void* data, size_t len) {
-    {
-        std::unique_lock<std::mutex> lock(m_sendMutex);
-        m_sendCv.wait(lock, [this] {
-            return m_sendQueue.size() < kMaxSendQueueSize || !m_running;
-        });
-        if (!m_running) {
-            return false;
-        }
-        // Fast-fail if no active connection to avoid queuing data that would be discarded.
-        {
-            std::lock_guard<std::mutex> connLock(m_connectionMutex);
-            if (!m_connection) {
-                return false;
-            }
-        }
-        SendItem item;
-        item.isPong = false;
-        item.isClose = false;
-        LOGD("SendBinary: %zu bytes requested", len);
-        item.data.assign(
-            static_cast<const uint8_t*>(data),
-            static_cast<const uint8_t*>(data) + len);
-        m_sendQueue.push(std::move(item));
+bool PocoWebsocketServer::SendBinary(const void* data, size_t len, uint64_t generation, bool priority) {
+    if (!generation) generation = m_generation.load();
+    std::unique_lock lock(m_sendMutex);
+    const size_t limit = priority ? kMaxSendQueueSize : kMaxSendQueueSize - 8;
+    if (!m_sendCv.wait_for(lock, std::chrono::milliseconds(priority ? 100 : 3000), [&] {
+        return m_sendQueue.size() < limit || !m_running || generation != m_generation;
+        }) || !m_running || generation != m_generation || !HasConnection()) return false;
+    SendItem item;
+    item.generation = generation;
+    item.data.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + len);
+    item.priority = priority;
+    auto position = m_sendQueue.end();
+    if (priority) {
+        position = std::find_if(m_sendQueue.begin(), m_sendQueue.end(),
+                                [](const SendItem& next) { return !next.priority; });
     }
-    m_sendCv.notify_one();
+    m_sendQueue.insert(position, std::move(item));
+    lock.unlock();
+    m_sendCv.notify_all();
     return true;
 }
 
@@ -670,47 +614,30 @@ void PocoWebsocketServer::SetOnConnectionStateChanged(ConnectionStateHandler han
 // Connection lifecycle (no thread management — threads are server-lifetime)
 // ===========================================================================
 
-void PocoWebsocketServer::AddConnection(const Poco::Net::WebSocket& ws) {
-    bool shouldNotify = false;
+uint64_t PocoWebsocketServer::AddConnection(const Poco::Net::WebSocket& ws) {
+    std::lock_guard dispatch(m_dispatchMutex);
     {
-        std::lock_guard<std::mutex> lock(m_connectionMutex);
-        if (m_connection) {
-            LOGI("New WebSocket connection overrides previous one, closing old socket");
-            try {
-                m_connection->close();
-            } catch (const std::exception& e) {
-                LOGE("Failed to close old WebSocket: %s", e.what());
-            }
-        }
+        std::lock_guard lock(m_connectionMutex);
+        if (m_connection || !m_running) return 0;
+        ++m_generation;
         m_connection = ws;
-        shouldNotify = true;
-        LOGI("AddConnection: WebSocket connection active");
     }
-    if (shouldNotify) {
-        NotifyConnectionState(true);
-    }
+    NotifyConnectionState(true);
+    return m_generation.load();
 }
 
 void PocoWebsocketServer::RemoveConnection(const Poco::Net::WebSocket& ws) {
-    bool shouldNotify = false;
+    std::lock_guard dispatch(m_dispatchMutex);
     {
-        std::lock_guard<std::mutex> lock(m_connectionMutex);
-        if (m_connection && *m_connection == ws) {
-            LOGI("RemoveConnection: WebSocket connection closed");
-            m_connection.reset();
-            shouldNotify = true;
-        } else if (m_connection) {
-            LOGD("RemoveConnection called by stale handler (already replaced)");
-        }
+        std::lock_guard lock(m_connectionMutex);
+        if (!m_connection || !(*m_connection == ws)) return;
+        m_connection.reset();
+        ++m_generation;
     }
-    if (shouldNotify) {
-        NotifyConnectionState(false);
-    }
+    m_sendCv.notify_all();
+    m_workCv.notify_all();
+    NotifyConnectionState(false);
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 void PocoWebsocketServer::NotifyConnectionState(bool connected) {
     if (m_onConnectionStateChanged) {

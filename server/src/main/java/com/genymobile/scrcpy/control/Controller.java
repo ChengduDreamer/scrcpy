@@ -20,6 +20,8 @@ import com.genymobile.scrcpy.wrappers.ServiceManager;
 
 import android.content.Intent;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Pair;
 import android.view.InputDevice;
@@ -80,7 +82,8 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
     private final ControlChannel controlChannel;
     private final CleanUp cleanUp;
     private final DeviceMessageSender sender;
-    private final boolean clipboardAutosync;
+    private volatile boolean clipboardAutosync;
+    private android.content.ClipboardManager.OnPrimaryClipChangedListener clipboardListener;
     private final boolean powerOn;
 
     private final KeyCharacterMap charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
@@ -97,14 +100,32 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
     private boolean keepDisplayPowerOff;
 
+    // When the desktop ADB server dies, adbd may retain a reverse socket
+    // indefinitely. Bound the lifetime of the encoder and virtual display
+    // even when neither EOF nor a new video frame ever arrives.
+    private static final long CONTROL_TIMEOUT_MS = 30000;
+    private final Handler keepAliveHandler;
+    private volatile long lastControlTime;
+    private final Runnable checkControl = this::checkControl;
+
+    private void checkControl() {
+        long remaining = CONTROL_TIMEOUT_MS - (SystemClock.uptimeMillis() - lastControlTime);
+        if (remaining > 0) {
+            keepAliveHandler.postDelayed(checkControl, remaining);
+        } else {
+            Ln.w("Desktop control timeout, closing mirror session");
+            Looper.getMainLooper().quitSafely();
+        }
+    }
+
     // Used for resetting video encoding on RESET_VIDEO message
     private SurfaceCapture surfaceCapture;
 
     public Controller(ControlChannel controlChannel, CleanUp cleanUp, Options options) {
         this.displayId = options.getDisplayId();
         this.controlChannel = controlChannel;
+        keepAliveHandler = options.getControlKeepAlive() ? new Handler(Looper.getMainLooper()) : null;
         this.cleanUp = cleanUp;
-        this.clipboardAutosync = options.getClipboardAutosync();
         this.powerOn = options.getPowerOn();
         initPointers();
         sender = new DeviceMessageSender(controlChannel);
@@ -114,25 +135,44 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             Ln.w("Input events are not supported for secondary displays before Android 10");
         }
 
-        // Make sure the clipboard manager is always created from the main thread (even if clipboardAutosync is disabled)
-        ClipboardManager clipboardManager = ServiceManager.getClipboardManager();
-        if (clipboardAutosync) {
-            // If control and autosync are enabled, synchronize Android clipboard to the computer automatically
-            if (clipboardManager != null) {
-                clipboardManager.addPrimaryClipChangedListener(() -> {
-                    if (isSettingClipboard.get()) {
-                        // This is a notification for the change we are currently applying, ignore it
+        // Construct the wrapper on the main looper, but do not subscribe without permission.
+        ServiceManager.getClipboardManager();
+        setClipboardAutosync(options.getClipboardAutosync());
+    }
+
+    private synchronized void setClipboardAutosync(boolean enabled) {
+        if (enabled == clipboardAutosync) {
+            return;
+        }
+        clipboardAutosync = false;
+        try {
+            ClipboardManager manager = ServiceManager.getClipboardManager();
+            if (manager == null) {
+                return;
+            }
+            if (!enabled) {
+                if (clipboardListener != null) {
+                    manager.removePrimaryClipChangedListener(clipboardListener);
+                    clipboardListener = null;
+                }
+                return;
+            }
+            if (clipboardListener == null) {
+                android.content.ClipboardManager.OnPrimaryClipChangedListener listener = () -> {
+                    if (!clipboardAutosync || isSettingClipboard.get()) {
                         return;
                     }
                     String text = Device.getClipboardText();
-                    if (text != null) {
-                        DeviceMessage msg = DeviceMessage.createClipboard(text);
-                        sender.send(msg);
+                    if (text != null && clipboardAutosync) {
+                        sender.send(DeviceMessage.createClipboard(text));
                     }
-                });
-            } else {
-                Ln.w("No clipboard manager, copy-paste between device and computer will not work");
+                };
+                manager.addPrimaryClipChangedListener(listener);
+                clipboardListener = listener;
             }
+            clipboardAutosync = true;
+        } catch (RuntimeException e) {
+            Ln.w("Clipboard listener unavailable");
         }
     }
 
@@ -222,6 +262,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
     @Override
     public void start(TerminationListener listener) {
+        if (keepAliveHandler != null) {
+            lastControlTime = SystemClock.uptimeMillis();
+            keepAliveHandler.postDelayed(checkControl, CONTROL_TIMEOUT_MS);
+        }
         thread = new Thread(() -> {
             try {
                 control();
@@ -241,6 +285,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
     @Override
     public void stop() {
+        if (keepAliveHandler != null) {
+            keepAliveHandler.removeCallbacks(checkControl);
+        }
+        setClipboardAutosync(false);
         if (thread != null) {
             thread.interrupt();
         }
@@ -259,6 +307,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
         ControlMessage msg;
         try {
             msg = controlChannel.recv();
+            if (keepAliveHandler != null) {
+                lastControlTime = SystemClock.uptimeMillis();
+            }
         } catch (IOException e) {
             // this is expected on close
             return false;
@@ -327,6 +378,24 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
                 break;
             case ControlMessage.TYPE_START_APP:
                 startAppAsync(msg.getText());
+                break;
+            case ControlMessage.TYPE_CLIPBOARD_SYNC_OFF:
+            case ControlMessage.TYPE_CLIPBOARD_SYNC_ON:
+                setClipboardAutosync(msg.getType() == ControlMessage.TYPE_CLIPBOARD_SYNC_ON);
+                break;
+            case ControlMessage.TYPE_TOUCH_QUERY:
+            case ControlMessage.TYPE_TOUCH_OFF:
+            case ControlMessage.TYPE_TOUCH_ON:
+                int action = msg.getType() - ControlMessage.TYPE_TOUCH_QUERY; // 0 query, 1 off, 2 on
+                int state = cleanUp == null ? 2 : cleanUp.updateShowTouches(action);
+                sender.send(DeviceMessage.createShowTouches(state));
+                break;
+            case ControlMessage.TYPE_KEEP_ALIVE:
+                break;
+            case ControlMessage.TYPE_REQUEST_KEY_FRAME:
+                if (surfaceCapture != null) {
+                    surfaceCapture.requestKeyFrame();
+                }
                 break;
             case ControlMessage.TYPE_RESET_VIDEO:
                 resetVideo();
@@ -618,14 +687,10 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
             pressReleaseKeycode(key, Device.INJECT_MODE_WAIT_FOR_FINISH);
         }
 
-        // If clipboard autosync is enabled, then the device clipboard is synchronized to the computer clipboard whenever it changes, in
-        // particular when COPY or CUT are injected, so it should not be synchronized twice. On Android < 7, do not synchronize at all rather than
-        // copying an old clipboard content.
-        if (!clipboardAutosync) {
-            String clipboardText = Device.getClipboardText();
-            if (clipboardText != null) {
-                DeviceMessage msg = DeviceMessage.createClipboard(clipboardText);
-                sender.send(msg);
+        if (copyKey == ControlMessage.COPY_KEY_NONE || !clipboardAutosync) {
+            String text = Device.getClipboardText();
+            if (text != null) {
+                sender.send(DeviceMessage.createClipboardReply(text));
             }
         }
     }

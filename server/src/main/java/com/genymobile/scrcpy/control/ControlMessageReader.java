@@ -46,6 +46,13 @@ public class ControlMessageReader {
             case ControlMessage.TYPE_COLLAPSE_PANELS:
             case ControlMessage.TYPE_ROTATE_DEVICE:
             case ControlMessage.TYPE_OPEN_HARD_KEYBOARD_SETTINGS:
+            case ControlMessage.TYPE_CLIPBOARD_SYNC_OFF:
+            case ControlMessage.TYPE_CLIPBOARD_SYNC_ON:
+            case ControlMessage.TYPE_TOUCH_QUERY:
+            case ControlMessage.TYPE_TOUCH_OFF:
+            case ControlMessage.TYPE_TOUCH_ON:
+            case ControlMessage.TYPE_KEEP_ALIVE:
+            case ControlMessage.TYPE_REQUEST_KEY_FRAME:
             case ControlMessage.TYPE_RESET_VIDEO:
                 return ControlMessage.createEmpty(type);
             case ControlMessage.TYPE_UHID_CREATE:

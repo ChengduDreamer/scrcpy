@@ -17,28 +17,11 @@
 
 namespace scrcpy {
 
-// Notification relay (M1): bridges the companion APK and the PC channel.
-//
-//   companion APK --(TCP 127.0.0.1:29748, 4B BE length + tc::Message)--> relay
-//   relay --(raw envelope bytes)--> WebSocket (g_wsServer) --> PC
-//   PC --(kNotificationControl)--> relay --(framed)--> companion APK
-//
-// Security: the first frame on a new TCP connection must be
-// kNotificationHandshake whose token matches /data/local/tmp/originpixel_agent_token
-// (written by PC via adb, 0600). If the token file is missing/unreadable the
-// relay rejects every connection (logged, never crashes).
-//
-// Threading model (mirrors PocoWebsocketServer's lifetime rules):
-//   Accept thread (relay-lifetime): accept(); a new connection closes and
-//                                   replaces the previous one (single client).
-//   Client thread (per connection): blocking frame read -> verify/forward.
-// Stop() closes the listen + client sockets to unblock both threads, then
-// joins them (accept thread joins the client thread on exit).
+// The APK authenticates on loopback. A separate PC session receives sanitized
+// status and confirmed events only. The control reader serializes Start/Stop.
 class NotificationRelay {
 public:
-    // Returns false when there is no PC-side channel; bytes are then dropped
-    // (the relay logs such drops, throttled).
-    using SendToPcHandler = std::function<bool(const uint8_t* data, size_t len)>;
+    using SendToPcHandler = std::function<bool(const uint8_t*, size_t, uint64_t, bool)>;
 
     static constexpr int kDefaultPort = 29748;
     static constexpr size_t kMaxFrameSize = 64 * 1024;  // single frame cap
@@ -54,10 +37,10 @@ public:
     // True once an agent APK is connected AND handshake-verified.
     bool HasAgent() const;
 
-    // PC -> agent: prepend the 4-byte BE length header and write to the agent
-    // socket. Thread-safe (called from the WebSocket work thread). Returns
-    // false when no verified agent is connected.
-    bool SendControl(const uint8_t* data, size_t len);
+    void SetSessionToken(std::string token);
+    void ClearSession();
+    void SetChannel(uint64_t generation);
+    void SetEnabled(bool enabled, uint64_t request);
 
     void SetSendToPcHandler(SendToPcHandler handler);
 
@@ -70,14 +53,13 @@ private:
     bool VerifyHandshake(const uint8_t* data, size_t len, std::string& agentVersionOut);
     std::string ReadTokenFile();
 
-    // Caller must hold m_clientMutex.
-    void CloseClientLocked();
+    void PublishStateLocked();
+    void SendControlLocked();
 
     std::atomic<bool> m_running{false};
 
     std::unique_ptr<Poco::Net::ServerSocket> m_listenSocket;
     std::thread m_acceptThread;
-    std::thread m_clientThread;
 
     mutable std::mutex m_clientMutex;
     std::optional<Poco::Net::StreamSocket> m_clientSocket;
@@ -85,9 +67,16 @@ private:
 
     SendToPcHandler m_sendToPc;
 
-    // Throttled-drop counters (log 1st, then every 60th).
-    std::atomic<uint64_t> m_dropNoPcCount{0};
-    std::atomic<uint64_t> m_dropBadTypeCount{0};
+    std::string m_sessionToken;
+    std::string m_agentVersion;
+    uint64_t m_pcGeneration = 0;
+    uint64_t m_pcRequest = 0;
+    uint64_t m_revision = 0;      // last command sent to the APK
+    uint64_t m_stateRevision = 0; // each transition, including an APK-local pause
+    bool m_enabled = false;
+    bool m_confirmed = false;
+    bool m_reporting = false;
+    bool m_appOnly = false;
 };
 
 }  // namespace scrcpy

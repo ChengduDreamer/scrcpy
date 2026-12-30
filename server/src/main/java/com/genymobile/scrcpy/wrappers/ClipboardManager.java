@@ -37,6 +37,10 @@ public final class ClipboardManager {
         return true;
     }
 
+    public void removePrimaryClipChangedListener(android.content.ClipboardManager.OnPrimaryClipChangedListener listener) {
+        manager.removePrimaryClipChangedListener(listener);
+    }
+
     public void addPrimaryClipChangedListener(android.content.ClipboardManager.OnPrimaryClipChangedListener listener) {
         manager.addPrimaryClipChangedListener(listener);
     }

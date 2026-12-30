@@ -42,6 +42,61 @@ JNIEnv *GetJniEnv() {
     return nullptr;
 }
 
+namespace {
+// Worker threads are native. Only detach a thread we attached ourselves.
+struct ScopedEnv {
+    JNIEnv *env = nullptr;
+    bool attached = false;
+
+    ScopedEnv() {
+        if (g_jvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+            attached = g_jvm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+            if (!attached) env = nullptr;
+        }
+    }
+    ~ScopedEnv() {
+        if (attached) g_jvm->DetachCurrentThread();
+    }
+};
+
+jclass cleanupClass = nullptr;
+jmethodID trackMethod = nullptr;
+}
+
+void CacheUploadCleanupJni(JNIEnv *env) {
+    auto cls = env->FindClass("com/genymobile/scrcpy/UploadCleanup");
+    if (cls) {
+        trackMethod = env->GetStaticMethodID(cls, "track", "([BJJZ)V");
+        if (trackMethod) cleanupClass = static_cast<jclass>(env->NewGlobalRef(cls));
+        env->DeleteLocalRef(cls);
+    }
+    if (!cleanupClass) {
+        env->ExceptionClear();
+        LOGE("Upload cleanup bridge unavailable");
+    }
+}
+
+void TrackStagedUpload(const std::string &path, uint64_t device, uint64_t inode, bool add) noexcept {
+    if (!cleanupClass || path.empty() || path.size() >= 4096) return;
+    ScopedEnv scope;
+    auto env = scope.env;
+    if (!env) return;
+    // File names are standard UTF-8. JNI NewStringUTF expects modified UTF-8.
+    const auto len = static_cast<jsize>(path.size());
+    auto raw = env->NewByteArray(len);
+    if (raw) {
+        env->SetByteArrayRegion(raw, 0, len, reinterpret_cast<const jbyte*>(path.data()));
+        if (!env->ExceptionCheck())
+            env->CallStaticVoidMethod(cleanupClass, trackMethod, raw, static_cast<jlong>(device),
+                                      static_cast<jlong>(inode), static_cast<jboolean>(add));
+        env->DeleteLocalRef(raw);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("Upload cleanup registration failed");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MediaScanner bridge (native -> Java)
 // ---------------------------------------------------------------------------
@@ -75,7 +130,8 @@ void ScanMediaFiles(const std::vector<std::string> &paths) {
     if (paths.empty() || !g_media_scanner_class || !g_scan_files_method) {
         return;
     }
-    JNIEnv *env = GetJniEnv();
+    ScopedEnv scope;
+    JNIEnv *env = scope.env;
     if (!env) {
         LOGE("ScanMediaFiles: no JNIEnv");
         return;

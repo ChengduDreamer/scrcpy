@@ -14,7 +14,10 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags '-std=c++20'
-                arguments "-DSC_HOST_PROTOC=D:/tools/protoc-35.0-rc-1-win64/bin/protoc.exe"
+                def hostProtoc = project.findProperty("SC_HOST_PROTOC") ?: System.getenv("SC_HOST_PROTOC")
+                if (hostProtoc) {
+                    arguments "-DSC_HOST_PROTOC=" + file(hostProtoc).absolutePath.replace('\\', '/')
+                }
             }
         }
 
@@ -27,9 +30,6 @@ android {
             debuggable true
             jniDebuggable true
             minifyEnabled false
-            packaging {
-                jniLibs.keepDebugSymbols += ['**/*.so']
-            }
         }
         release {
             minifyEnabled false

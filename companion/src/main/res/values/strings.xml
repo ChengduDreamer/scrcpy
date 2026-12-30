@@ -1,6 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">原点通知助手</string>
-    <string name="installed_hint">原点通知助手已安装。通知同步由电脑端自动驱动，无需在此操作。</string>
-    <string name="fgs_title">原点通知助手正在运行（通知同步保活）</string>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
+    <string name="app_name">OriginPixel Agent</string>
+    <string name="version">v%1$s</string>
+    <string name="permission_title">Allow notification access</string>
+    <string name="permission_hint">Messages may include verification codes. You can hide content below before allowing OriginPixel Agent in Settings.</string>
+    <string name="permission_hidden_hint">Titles and messages will stay on this phone. Allow OriginPixel Agent in Settings, then return here.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="settings_unavailable">Search for “notification access” in system settings.</string>
+    <string name="binding_title">Waiting for Android</string>
+    <string name="binding_hint">Access is granted. If Android does not reconnect, turn notification access off and on again in Settings.</string>
+    <string name="waiting_title">Waiting for sync</string>
+    <string name="waiting_hint">Connect this phone in OriginPixel Mirror, then turn on notification sync for it in Settings on your computer.</string>
+    <string name="active_title">Syncing notifications</string>
+    <string name="active_hint">New notifications appear on the connected computer. Use the switch below to pause sharing.</string>
+    <string name="paused_title">Sync paused</string>
+    <string name="paused_hint">New notifications stay on this phone, even after reconnecting. Use the switch below to resume.</string>
+    <string name="settings">Sync settings</string>
+    <string name="permission">Notification access</string>
+    <string name="granted">Allowed</string>
+    <string name="denied">Off</string>
+    <string name="computer">Sync connection</string>
+    <string name="connected">Connected</string>
+    <string name="offline">Offline</string>
+    <string name="allow_sync">Allow sync</string>
+    <string name="hide_content">Hide notification content</string>
+    <string name="privacy_hidden">Only the app name, package name and time are shared. Titles and messages stay on this phone.</string>
+    <string name="active_hidden_hint">New alerts show the app name and time on your computer. Titles and text stay on this phone.</string>
+    <string name="privacy">Shared details include the app, package name, time, title and message. Messages may contain verification codes. Only connect to a computer you trust.</string>
+    <string name="status_channel">Notification sync status</string>
+    <string name="manage">Tap to manage notification sync</string>
 </resources>

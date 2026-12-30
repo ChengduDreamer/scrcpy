@@ -108,7 +108,7 @@ namespace tc
 
 
 
-    bool FileTransferPlugin::SendProtoMessage(std::string stream_id, std::shared_ptr<Message> msg) {
+    bool FileTransferPlugin::SendProtoMessage(std::string, std::shared_ptr<Message> msg) {
         if (!sender_) {
             YK_LOGE("SendProtoMessage: sender not set");
             return false;
@@ -118,8 +118,8 @@ namespace tc
             YK_LOGE("SendProtoMessage: SerializeToString failed");
             return false;
         }
-        std::vector<uint8_t> data(payload.begin(), payload.end());
-        return sender_(std::move(stream_id), std::move(data));
+        // ACKs release the other direction's window. Leave data and end packets in FIFO order.
+        return sender_(payload, msg->type() == kFileTransDataPacketResponse || msg->type() == kOnHeartBeat);
     }
 
 }

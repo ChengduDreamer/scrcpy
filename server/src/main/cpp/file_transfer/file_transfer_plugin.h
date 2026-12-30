@@ -30,8 +30,7 @@ namespace tc
 
     class FileTransferPlugin {
     public:
-        using SendMessageCallback = std::function<bool(const std::string& stream_id,
-                                                        const std::vector<uint8_t>& data)>;
+        using SendMessageCallback = std::function<bool(const std::string& data, bool priority)>;
 
 //        std::string GetPluginId() override;
 //        std::string GetPluginName() override;
@@ -49,8 +48,9 @@ namespace tc
         //LanguageKind GetCurrentLanguage();
 
     private:
-        std::shared_ptr<FileTransmitMsgInterface> file_trans_msg_interface_ = nullptr;
         SendMessageCallback sender_;
+        // Destroy and join callback producers before their sender.
+        std::shared_ptr<FileTransmitMsgInterface> file_trans_msg_interface_;
     };
 
 }

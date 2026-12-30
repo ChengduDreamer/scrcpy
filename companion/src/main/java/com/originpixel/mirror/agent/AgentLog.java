@@ -11,7 +11,9 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Minimal file logger for on-device debugging. Some ROMs hide the app's
@@ -25,8 +27,7 @@ import java.util.concurrent.Executors;
  * logging can never break the agent. Once the file exceeds 256KB it is
  * truncated and rewritten from the head.
  *
- * Notification content and raw session tokens must never be written here;
- * use tokenTag() for token correlation.
+ * Notification content and session identifiers must never be written here.
  */
 final class AgentLog {
 
@@ -49,11 +50,11 @@ final class AgentLog {
         }
         try {
             file = new File(context.getApplicationContext().getFilesDir(), FILE_NAME);
-            writer = Executors.newSingleThreadExecutor(r -> {
+            writer = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(128), r -> {
                 Thread thread = new Thread(r, "OriginPixelAgent-Log");
                 thread.setDaemon(true);
                 return thread;
-            });
+            }, new ThreadPoolExecutor.DiscardOldestPolicy());
         } catch (RuntimeException e) {
             file = null;
             writer = null;
@@ -72,24 +73,9 @@ final class AgentLog {
         log(Log.ERROR, 'E', msg, tr);
     }
 
-    /**
-     * Non-reversible token fingerprint for log correlation (first/last 4
-     * chars plus length); the raw token is never logged.
-     */
-    static String tokenTag(String token) {
-        if (token == null || token.isEmpty()) {
-            return "none";
-        }
-        if (token.length() < 8) {
-            return "***len" + token.length();
-        }
-        return token.substring(0, 4) + "~" + token.substring(token.length() - 4)
-                + "/len" + token.length();
-    }
-
     private static void log(int priority, char level, String msg, Throwable tr) {
         String full = tr == null ? msg
-                : msg + " (" + tr.getClass().getSimpleName() + ": " + tr.getMessage() + ")";
+                : msg + " (" + tr.getClass().getSimpleName() + ")";
         // Keep the logcat path too, for ROMs where it works.
         Log.println(priority, TAG, full);
         ExecutorService w;

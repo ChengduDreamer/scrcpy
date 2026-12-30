@@ -9,3 +9,5 @@ build/
 local.properties
 /scrcpy-server
 /server/src/main/libs
+.cxx/
+__pycache__/

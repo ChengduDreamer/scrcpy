@@ -24,9 +24,7 @@ namespace tc {
 		fs::path dir_path(path);
 		std::error_code ec;
 
-		YK_LOGI("[Android] GetFilesListImpl START path={}", path);
 		if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec)) {
-			YK_LOGI("[Android] GetFilesListImpl path not exists or not dir, path={}, ec={}", path, ec.message());
 			return file_infos;
 		}
 
@@ -34,7 +32,6 @@ namespace tc {
 		int skip_count = 0;
 		for (const auto& entry : fs::directory_iterator(dir_path, fs::directory_options::skip_permission_denied, ec)) {
 			if (ec) {
-				YK_LOGI("[Android] GetFilesListImpl iterator ec, path={}, ec={}", path, ec.message());
 				ec.clear();
 				continue;
 			}
@@ -44,7 +41,6 @@ namespace tc {
 			info.set_name(p.filename().string());
 			info.set_path(fs::absolute(p, ec).string());
 			if (ec) {
-				YK_LOGI("[Android] GetFilesListImpl absolute failed, name={}, ec={}", info.name(), ec.message());
 				ec.clear();
 				continue;
 			}
@@ -54,7 +50,6 @@ namespace tc {
 			// 这里 ec 失败仅置 0 并保留条目，减少漏文件。
 			bool is_dir = entry.is_directory(ec);
 			if (ec) {
-				YK_LOGI("[Android] GetFilesListImpl is_directory failed, name={}, ec={}", info.name(), ec.message());
 				ec.clear();
 				skip_count++;
 				continue;
@@ -70,7 +65,6 @@ namespace tc {
 			else {
 				bool is_file = entry.is_regular_file(ec);
 				if (ec) {
-					YK_LOGI("[Android] GetFilesListImpl is_regular_file failed, name={}, ec={}", info.name(), ec.message());
 					ec.clear();
 					skip_count++;
 					continue;
@@ -80,12 +74,10 @@ namespace tc {
 					std::error_code size_ec;
 					info.set_size(fs::file_size(p, size_ec));
 					if (size_ec) {
-						YK_LOGI("[Android] GetFilesListImpl file_size failed, name={}, ec={}", info.name(), size_ec.message());
 						info.set_size(0);
 					}
 					auto ftime = fs::last_write_time(p, ec);
 					if (ec) {
-						YK_LOGI("[Android] GetFilesListImpl last_write_time failed, name={}, ec={}", info.name(), ec.message());
 						info.set_date(0);
 						ec.clear();
 					}
@@ -101,7 +93,6 @@ namespace tc {
 			}
 			file_infos.emplace_back(std::move(info));
 		}
-		YK_LOGI("[Android] GetFilesListImpl END path={}, entry_count={}, valid_count={}, skip_count={}", path, entry_count, file_infos.size(), skip_count);
 		return file_infos;
 	}
 
@@ -112,22 +103,18 @@ namespace tc {
 			fs::path visit_path(path);
 			std::error_code ec;
 
-			YK_LOGI("[Android] GetFilesList called path={}", path);
 			if (!fs::exists(visit_path, ec)) {
-				YK_LOGI("[Android] GetFilesList path not exists, path={}", path);
 				return { false, {}, permission_log + "The accessed directory no longer exists", s_file_permission_path_ };
 			}
 			if (!fs::is_directory(visit_path, ec)) {
-				YK_LOGI("[Android] GetFilesList path not dir, path={}", path);
 				return { false, {}, permission_log + "The accessed path is not a valid folder or disk directory", s_file_permission_path_ };
 			}
 
 			std::vector<tc::FileDescInfo> file_infos = GetFilesListImpl(path);
-			YK_LOGI("[Android] GetFilesList returning path={}, count={}", path, file_infos.size());
 			return { true, std::move(file_infos), permission_log, s_file_permission_path_ };
 		}
 		catch (std::exception& e) {
-			YK_LOGE("[Android] GetFilesList EXCEPTION path={}, error={}", path, e.what());
+			YK_LOGE("File operation failed");
 			return { false, {}, e.what(), s_file_permission_path_ };
 		}
 	}
@@ -185,7 +172,7 @@ namespace tc {
 			return { true, std::move(file_infos), "", s_file_permission_path_ };
 		}
 		catch (const std::exception& e) {
-			YK_LOGE("RecursiveGetFilesList path is {}, error is {}", path, e.what());
+			YK_LOGE("File operation failed");
 			return { false, {}, e.what(), s_file_permission_path_ };
 		}
 	}
@@ -236,7 +223,7 @@ namespace tc {
 		catch (const std::exception& e) {
 			ret = false;
 			err_msg = e.what();
-			YK_LOGE("CreateFolder folder_path is {}, error is {}", folder_path, err_msg);
+			YK_LOGE("File operation failed");
 		}
 		return { ret, err_msg };
 	}
@@ -328,27 +315,28 @@ namespace tc {
 		}
 		catch (const std::exception& e) {
 			std::string s = e.what();
-			YK_LOGE("FileOperate::CreateNewFolder parent_path is {} error is {}", parent_path_str, s);
+			YK_LOGE("File operation failed");
 			return { false, "", "Create new folder failed: " + s };
 		}
 	}
 
-	std::tuple<bool, uint64_t, uint64_t> FileOperate::IsExists(const std::string& u8_path) {
+	std::tuple<bool, uint64_t, uint64_t, bool> FileOperate::IsExists(const std::string& u8_path) {
 		try {
 			namespace fs = std::filesystem;
 			std::error_code ec;
 			fs::path p(u8_path);
 
-			if (!fs::exists(p, ec)) {
-				return { false, 0, 0 };
-			}
+            const auto status = fs::symlink_status(p, ec);
+            if (status.type() == fs::file_type::not_found) {
+                return {false, 0, 0, true};
+            }
+            if (ec || !fs::is_regular_file(status)) return {false, 0, 0, false};
 
 			uint64_t file_size = 0;
 			uint64_t date_changed = 0;
 
-			if (fs::is_regular_file(p, ec)) {
-				file_size = fs::file_size(p, ec);
-			}
+            file_size = fs::file_size(p, ec);
+            if (ec) return {false, 0, 0, false};
 
 			auto ftime = fs::last_write_time(p, ec);
 			if (!ec) {
@@ -356,12 +344,12 @@ namespace tc {
 				date_changed = static_cast<uint64_t>(secs);
 			}
 
-			return { true, file_size, date_changed };
+			return { true, file_size, date_changed, true };
 		}
 		catch (const std::exception& e) {
 			std::string s = e.what();
-			YK_LOGE("FileOperate::IsExists error is {}", s);
-			return { false, 0, 0 };
+			YK_LOGE("FileOperate::IsExists failed");
+			return { false, 0, 0, false };
 		}
 	}
 
@@ -376,7 +364,7 @@ namespace tc {
 			}
 
 			fs::path new_name(u8_new_name);
-			if (new_name.has_parent_path()) {
+			if (new_name.empty() || new_name == "." || new_name == ".." || new_name.has_parent_path() || u8_new_name.find('\0') != std::string::npos) {
 				return { false, "", "Rename failed: new name contains path" };
 			}
 
@@ -395,7 +383,7 @@ namespace tc {
 		}
 		catch (const std::exception& e) {
 			std::string s = e.what();
-			YK_LOGE("FileOperate::Rename error is {}", s);
+			YK_LOGE("FileOperate::Rename failed");
 			return { false, "", "Rename failed: " + s };
 		}
 	}
